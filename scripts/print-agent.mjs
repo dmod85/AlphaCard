@@ -7,6 +7,7 @@ import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { orderNumberForLabel, scanNewLabels } from './label-print.mjs';
+import { resolveQueuePollMs, resubscribeDelayMs, isChannelFailure } from './print-agent-config.mjs';
 
 // -----------------------------------------------------------------------
 // Local packing-slip print agent.
@@ -18,6 +19,12 @@ import { orderNumberForLabel, scanNewLabels } from './label-print.mjs';
 // the PDF straight to the printer via SumatraPDF's silent CLI printing.
 // Also does a one-time catch-up scan on startup for anything generated
 // while this script wasn't running.
+//
+// Manual reprint requests (ebay_webhook_events rows with topic
+// PACKING_SLIP_PRINT / SHIPPING_LABEL_PRINT) are picked up by polling the
+// queue every QUEUE_POLL_MS (default and minimum 60 s, optional env
+// PRINT_QUEUE_POLL_MS). ebay_webhook_events is NOT on Realtime, so a reprint
+// request can take up to ~60 s to start printing.
 //
 // Required env vars (reads from .env.local in the repo root):
 //   NEXT_PUBLIC_SUPABASE_URL
@@ -184,7 +191,28 @@ async function catchUpPending() {
   }
 }
 
+let realtimeChannel = null;
+let resubscribeTimer = null;
+let resubscribeAttempts = 0;
+
+function scheduleResubscribe(reason) {
+  if (resubscribeTimer) return; // one pending rejoin at a time
+  resubscribeAttempts += 1;
+  const delay = resubscribeDelayMs(resubscribeAttempts);
+  console.log(`[print-agent] realtime ${reason}; resubscribing in ${Math.round(delay / 1000)}s (attempt ${resubscribeAttempts})`);
+  resubscribeTimer = setTimeout(() => {
+    resubscribeTimer = null;
+    subscribe();
+  }, delay);
+}
+
 function subscribe() {
+  // Drop any previous channel first so we never hold two subscriptions.
+  if (realtimeChannel) {
+    const old = realtimeChannel;
+    realtimeChannel = null; // CLOSED from this teardown must not trigger another rejoin
+    supabase.removeChannel(old).catch(() => {});
+  }
   const channel = supabase
     .channel('packing-slip-print')
     .on(
@@ -197,21 +225,16 @@ function subscribe() {
         }
       }
     )
-    .on(
-      'postgres_changes',
-      { event: 'INSERT', schema: 'public', table: 'ebay_webhook_events' },
-      (payload) => {
-        const row = payload.new;
-        if (row.topic === 'PACKING_SLIP_PRINT') {
-          printQueuedSlips().catch((err) => console.error('[print-agent] slip queue:', err.message || err));
-        } else if (row.topic === 'SHIPPING_LABEL_PRINT') {
-          printQueuedLabels().catch((err) => console.error('[print-agent] label queue:', err.message || err));
-        }
-      }
-    )
     .subscribe((status) => {
       console.log(`[print-agent] realtime status: ${status}`);
+      if (channel !== realtimeChannel) return; // stale channel
+      if (status === 'SUBSCRIBED') {
+        resubscribeAttempts = 0;
+      } else if (isChannelFailure(status)) {
+        scheduleResubscribe(status);
+      }
     });
+  realtimeChannel = channel;
   return channel;
 }
 
@@ -442,10 +465,39 @@ setInterval(() => {
   printSlipsForNewLabels().catch((err) => console.error('[label]', err.message || err));
 }, 5000);
 
+// Reprint requests arrive as ebay_webhook_events rows. Poll them (no realtime
+// subscription on that table). One cheap query covers both topics; the queue
+// handlers (with their in-flight guards) only run when a row is waiting.
+const QUEUE_POLL_MS = resolveQueuePollMs(process.env.PRINT_QUEUE_POLL_MS);
+let queuePollBusy = false;
+async function pollQueues() {
+  if (queuePollBusy) return;
+  queuePollBusy = true;
+  try {
+    const { data, error } = await supabase
+      .from('ebay_webhook_events')
+      .select('topic')
+      .in('topic', ['PACKING_SLIP_PRINT', 'SHIPPING_LABEL_PRINT'])
+      .limit(20);
+    if (error) {
+      console.error('[print-agent] queue poll:', error.message);
+      return;
+    }
+    const topics = new Set((data ?? []).map((row) => row.topic));
+    if (topics.has('PACKING_SLIP_PRINT')) {
+      printQueuedSlips().catch((err) => console.error('[print-agent] slip queue:', err.message || err));
+    }
+    if (topics.has('SHIPPING_LABEL_PRINT')) {
+      printQueuedLabels().catch((err) => console.error('[print-agent] label queue:', err.message || err));
+    }
+  } finally {
+    queuePollBusy = false;
+  }
+}
 setInterval(() => {
-  printQueuedSlips().catch((err) => console.error('[print-agent] slip queue:', err.message || err));
-  printQueuedLabels().catch((err) => console.error('[print-agent] label queue:', err.message || err));
-}, 300000);
+  pollQueues().catch((err) => console.error('[print-agent] queue poll:', err.message || err));
+}, QUEUE_POLL_MS);
+console.log(`[print-agent] polling the print queue every ${Math.round(QUEUE_POLL_MS / 1000)}s`);
 
 function cleanupSavedLabels() {
   try {

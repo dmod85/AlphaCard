@@ -730,7 +730,15 @@ function SalesPageContent() {
   const searchParams = useSearchParams();
   const skuFilter = searchParams.get('sku')?.trim() || '';
   const [sales, setSales] = useState<Sale[]>([]);
-  const { isConnected: liveConnected, lastUpdate: liveUpdate } = useSalesRealtimeSync(setSales);
+  // When the tab comes back from the background, reload the sales list from the
+  // database the same way the page's first load does (sync=false: no eBay call).
+  const reloadSalesFromDb = useCallback(async () => {
+    const res = await fetch('/api/ebay/sold-orders?sync=false');
+    if (!res.ok) return;
+    const data = await res.json();
+    if (Array.isArray(data.sales)) setSales(data.sales);
+  }, []);
+  const { isConnected: liveConnected, lastUpdate: liveUpdate } = useSalesRealtimeSync(setSales, reloadSalesFromDb);
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
