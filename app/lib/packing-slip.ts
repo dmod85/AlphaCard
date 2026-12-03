@@ -1,4 +1,5 @@
 import 'server-only';
+import { repeatBuyerLabel } from '@/app/lib/repeat-buyer';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -57,6 +58,12 @@ export interface PackingSlipOrder {
   items: PackingSlipItem[];
   storeName: string;
   storeUrl?: string | null;
+  /**
+   * Total orders this buyer has placed with the store, including this one.
+   * 2 or more prints the repeat-buyer badge and thank-you line; unset or 1
+   * leaves the slip unchanged.
+   */
+  repeatBuyerOrders?: number | null;
 }
 
 function fmt$(n: number | null | undefined): string {
@@ -186,10 +193,62 @@ async function drawSlip(
     });
   }
 
+  // Repeat-buyer badge: bold black bordered box in the empty top-left of the
+  // header (no extra height), so it is easy to spot when packing and still
+  // prints clearly in black and white.
+  const repeatCount = order.repeatBuyerOrders ?? 0;
+  const isRepeat = repeatCount >= 2;
+  if (isRepeat) {
+    const label = repeatBuyerLabel(repeatCount);
+    const nameLeft = centerX(fontBold, order.storeName, storeNameSize, centerLineX);
+    const logoLeft = logoImage ? centerLineX - logoSize / 2 : Infinity;
+    const badgeRoom = Math.min(nameLeft, logoLeft) - 6 - M;
+    const badgeW = Math.max(60, Math.min(112, badgeRoom));
+    const fit = Math.min(1, (badgeW - 10) / fontBold.widthOfTextAtSize(label.badge, 11));
+    const topSize = 11 * fit;
+    const subSize = 13 * Math.min(1, (badgeW - 10) / fontBold.widthOfTextAtSize(label.detail, 13));
+    const badgeH = 36;
+    page.drawRectangle({
+      x: M,
+      y: headerTop - badgeH,
+      width: badgeW,
+      height: badgeH,
+      borderColor: rgb(0, 0, 0),
+      borderWidth: 2.5,
+    });
+    page.drawText(label.badge, {
+      x: M + badgeW / 2 - fontBold.widthOfTextAtSize(label.badge, topSize) / 2,
+      y: headerTop - 15,
+      size: topSize,
+      font: fontBold,
+      color: rgb(0, 0, 0),
+    });
+    page.drawText(label.detail, {
+      x: M + badgeW / 2 - fontBold.widthOfTextAtSize(label.detail, subSize) / 2,
+      y: headerTop - 30,
+      size: subSize,
+      font: fontBold,
+      color: rgb(0, 0, 0),
+    });
+  }
+
   y = Math.min(storeNameY, headerTop - qrSize - 12) - 12;
 
   page.drawLine({ start: { x: M, y }, end: { x: pageW - M, y }, thickness: 1.25, color: accent });
-  y -= 18;
+  if (isRepeat) {
+    // Thank-you line near the top, just under the header rule (+7pt of height).
+    const thanks = 'Thank you for being a repeat buyer!';
+    page.drawText(thanks, {
+      x: centerX(fontBold, thanks, 9.5, centerLineX),
+      y: y - 11,
+      size: 9.5,
+      font: fontBold,
+      color: black,
+    });
+    y -= 11 + 14;
+  } else {
+    y -= 18;
+  }
 
   // ---- Order meta (left) + Ship To box (right) ------------------------------
   const rightColW = 148;

@@ -130,7 +130,10 @@ async function main() {
 
     const first = rows[0];
     const { generatePackingSlipPdf } = await import('../app/lib/packing-slip.ts');
+    const { fetchRepeatBuyerInfo } = await import('../app/lib/repeat-buyer.ts');
+    const repeat = await fetchRepeatBuyerInfo(supabase, first);
     const pdfBytes = await generatePackingSlipPdf({
+        repeatBuyerOrders: repeat && repeat.orderCount >= 2 ? repeat.orderCount : null,
         orderNumber: first.order_number,
         salesRecordNumber: first.sales_record_number,
         saleDate: first.sale_date,
