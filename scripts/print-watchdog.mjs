@@ -52,14 +52,31 @@ export function cleanReason(reason) {
 }
 
 /** Add (or keep) an expectation. The earliest expectedAt wins. Returns a new map. */
-export function addExpected(pending, { type, id, expectedAt, detail }, now) {
+/**
+ * A missing inbox/saved PDF is not a hard failure: the Sales-page reprint may
+ * race the folder watcher, or the file may not have been dropped yet.
+ */
+export function isMissingLabelPdf(reason) {
+  return /No shipping-label PDF found/i.test(String(reason?.message ?? reason ?? ''));
+}
+
+/**
+ * Add (or keep) an expectation. The earliest expectedAt wins, but a timestamp
+ * that is already past the alert delay is clamped to `now`. Otherwise a catch-up
+ * or realtime event for a slip generated >5 min ago would alert immediately,
+ * even as the agent is printing it.
+ */
+export function addExpected(pending, { type, id, expectedAt, detail }, now, alertAfterMs = DEFAULT_ALERT_AFTER_MS) {
   const key = alertKey(type, id);
   const next = { ...pending };
   const prev = next[key];
+  const delay = Number.isFinite(alertAfterMs) && alertAfterMs > 0 ? alertAfterMs : DEFAULT_ALERT_AFTER_MS;
+  let at = resolveExpectedAt(expectedAt, now);
+  if (now - at >= delay) at = now;
   next[key] = {
     type,
     id: String(id),
-    expectedAt: prev ? Math.min(prev.expectedAt, resolveExpectedAt(expectedAt, now)) : resolveExpectedAt(expectedAt, now),
+    expectedAt: prev ? Math.min(prev.expectedAt, at) : at,
     detail: detail || prev?.detail || '',
     lastError: prev?.lastError || '',
   };
