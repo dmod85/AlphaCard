@@ -14,6 +14,7 @@ import {
   findOverdue,
   formatFailureAlert,
   formatOverdueAlert,
+  isMissingLabelPdf,
   markDone,
   pruneAlerted,
   resolveAlertAfterMs,
@@ -72,8 +73,9 @@ test('already alerted items are not overdue again (dedupe)', () => {
 });
 
 test('overdue items are sorted oldest first', () => {
-  let p = addExpected({}, { type: 'slip', id: 'new', expectedAt: NOW - 6 * MIN }, NOW);
-  p = addExpected(p, { type: 'slip', id: 'old', expectedAt: NOW - 20 * MIN }, NOW);
+  // Track each item starting at its own time (inside the window so they are not clamped).
+  let p = addExpected({}, { type: 'slip', id: 'old' }, NOW - 20 * MIN);
+  p = addExpected(p, { type: 'slip', id: 'new' }, NOW - 6 * MIN);
   assert.deepEqual(findOverdue(p, {}, NOW, 5 * MIN).map((i) => i.id), ['old', 'new']);
 });
 
@@ -149,4 +151,29 @@ test('failure alert includes the reason and never any URL', () => {
   assert.equal(text, '❌ Packing slip for order 14-3 failed to print.\nReason: download failed: HTTP 404');
   assert.doesNotMatch(text, /discord\.com/);
   assert.equal(formatFailureAlert({ type: 'label', id: '9', reason: '' }), '❌ Shipping label for order 9 failed to print.');
+});
+
+test('a slip generated more than the alert delay ago is not already overdue when first tracked', () => {
+  const generatedAt = NOW - 20 * MIN; // packing_slip_generated_at from hours-ago ship, or leftover unprinted row
+  const p = addExpected({}, { type: 'slip', id: 'A', expectedAt: new Date(generatedAt).toISOString(), detail: 'Card' }, NOW, 5 * MIN);
+  assert.equal(p['slip:A'].expectedAt, NOW, 'clock starts when the agent begins tracking, not when the slip was first generated');
+  assert.equal(findOverdue(p, {}, NOW, 5 * MIN).length, 0);
+  assert.equal(findOverdue(p, {}, NOW + 5 * MIN - 1, 5 * MIN).length, 0);
+  assert.equal(findOverdue(p, {}, NOW + 5 * MIN, 5 * MIN).length, 1);
+});
+
+test('a recent generatedAt inside the window is kept, so a 3-min-old slip alerts after 2 more minutes', () => {
+  const generatedAt = NOW - 3 * MIN;
+  const p = addExpected({}, { type: 'slip', id: 'A', expectedAt: generatedAt }, NOW, 5 * MIN);
+  assert.equal(p['slip:A'].expectedAt, generatedAt);
+  assert.equal(findOverdue(p, {}, NOW + 2 * MIN - 1, 5 * MIN).length, 0);
+  assert.equal(findOverdue(p, {}, NOW + 2 * MIN, 5 * MIN).length, 1);
+});
+
+test('isMissingLabelPdf detects the inbox-miss message and not a printer error', () => {
+  assert.equal(isMissingLabelPdf('No shipping-label PDF found for this order. Download it from eBay into /inbox or /Downloads, then run the command again.'), true);
+  assert.equal(isMissingLabelPdf(new Error('No shipping-label PDF found for this order.')), true);
+  assert.equal(isMissingLabelPdf('lp: printer offline'), false);
+  assert.equal(isMissingLabelPdf(undefined), false);
+  assert.equal(isMissingLabelPdf(''), false);
 });

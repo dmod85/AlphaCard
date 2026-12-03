@@ -80,7 +80,7 @@ export function createPrintAlerts({
     /** A print is expected for (type, id). `expectedAt` may be an ISO timestamp from the DB. */
     expect(type, id, { expectedAt, detail } = {}) {
       load();
-      pending = addExpected(pending, { type, id, expectedAt, detail }, now());
+      pending = addExpected(pending, { type, id, expectedAt, detail }, now(), getAlertAfterMs());
     },
 
     /** The print finished (or is no longer needed). Clears pending and the alerted flag. */

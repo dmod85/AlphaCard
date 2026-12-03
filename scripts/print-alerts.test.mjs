@@ -49,11 +49,15 @@ test('an overdue print alerts exactly once, even across many sweeps', async () =
   assert.match(sent[0].body.content, /Packing slip for order A \(Some Card\) has not printed after 5 min/);
 });
 
-test('expectedAt from the database is honored (old queue row alerts on the next sweep)', async () => {
+test('a queue row already older than the delay is given a fresh window, then alerts once it elapses', async () => {
   const { alerts, sent, clock } = harness();
   alerts.expect('label', 'A', { expectedAt: new Date(clock.t - 8 * MIN).toISOString(), detail: 'reprint' });
+  assert.equal(await alerts.sweep(), 0, 'must not alert the instant the agent starts tracking a stale row');
+  clock.t += 5 * MIN - 1;
+  assert.equal(await alerts.sweep(), 0);
+  clock.t += 1;
   assert.equal(await alerts.sweep(), 1);
-  assert.match(sent[0].body.content, /after 8 min/);
+  assert.match(sent[0].body.content, /after 5 min/);
 });
 
 test('an immediate failure alerts once and the later overdue sweep stays quiet', async () => {
@@ -166,4 +170,34 @@ test('no successful-print message is ever sent', async () => {
   clock.t += 60 * MIN;
   await alerts.sweep();
   assert.equal(sent.length, 0);
+});
+
+test('catch-up of a slip generated 20 min ago does not Discord-alert if it prints right away', async () => {
+  const { alerts, sent, clock } = harness();
+  alerts.expect('slip', 'A', { expectedAt: new Date(clock.t - 20 * MIN).toISOString(), detail: 'Card' });
+  assert.equal(await alerts.sweep(), 0, 'must not be overdue at the moment we start tracking');
+  alerts.done('slip', 'A'); // printOrder completed
+  clock.t += 30 * MIN;
+  assert.equal(await alerts.sweep(), 0);
+  assert.equal(sent.length, 0);
+});
+
+test('a queued label with no PDF yet does not fail immediately; a later watcher print clears it', async () => {
+  const { alerts, sent, clock } = harness();
+  alerts.expect('label', 'A', { detail: 'reprint' });
+  // agent used to call fail() here when printShippingLabel returned "No shipping-label PDF found"
+  clock.t += 30 * 1000;
+  assert.equal(await alerts.sweep(), 0);
+  alerts.done('label', 'A'); // watcher printed it and matched the order
+  clock.t += 30 * MIN;
+  assert.equal(await alerts.sweep(), 0);
+  assert.equal(sent.length, 0);
+});
+
+test('a queued label with no PDF does alert once if nothing prints within the delay', async () => {
+  const { alerts, sent, clock } = harness();
+  alerts.expect('label', 'A', { detail: 'reprint' });
+  clock.t += 5 * MIN;
+  assert.equal(await alerts.sweep(), 1);
+  assert.match(sent[0].body.content, /Shipping label for order A \(reprint\) has not printed after 5 min/);
 });

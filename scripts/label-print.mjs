@@ -384,7 +384,10 @@ export async function scanNewLabels() {
             }
             labelWaiting.delete(filePath);
             if (decision.type === 'ignore') continue;
-            if (decision.type === 'seen') continue;
+            if (decision.type === 'seen') {
+                printAlerts.done('label', path.basename(filePath));
+                continue;
+            }
             if (decision.type === 'duplicate') {
                 state[filePath] = mtime;
                 printAlerts.done('label', path.basename(filePath)); // same PDF already printed

@@ -9,6 +9,7 @@ import { createClient } from '@supabase/supabase-js';
 import { orderNumberForLabel, scanNewLabels } from './label-print.mjs';
 import { resolveQueuePollMs, resubscribeDelayMs, isChannelFailure } from './print-agent-config.mjs';
 import { printAlerts } from './print-alerts.mjs';
+import { isMissingLabelPdf } from './print-watchdog.mjs';
 
 // -----------------------------------------------------------------------
 // Local packing-slip print agent.
@@ -108,10 +109,10 @@ async function claimOrder(orderNumber) {
     .select('id, packing_slip_url');
   if (error) {
     console.error(`[print-agent] claim failed for ${orderNumber}:`, error.message);
-    return null;
+    return { error };
   }
-  if (!data || data.length === 0) return null; // already claimed/printed elsewhere
-  return data[0].packing_slip_url;
+  if (!data || data.length === 0) return { url: null }; // already claimed/printed elsewhere
+  return { url: data[0].packing_slip_url };
 }
 
 function printPdf(filePath) {
@@ -142,11 +143,17 @@ async function printOrder(orderNumber) {
   if (printing.has(orderNumber)) return;
   printing.add(orderNumber);
   try {
-    const slipUrl = await claimOrder(orderNumber);
-    if (!slipUrl) {
+    const claimed = await claimOrder(orderNumber);
+    if (claimed.error) {
+      // Transient DB error — keep the expectation so the watchdog can still alert.
+      printAlerts.note('slip', orderNumber, claimed.error);
+      return;
+    }
+    if (!claimed.url) {
       printAlerts.done('slip', orderNumber); // already printed elsewhere, or no slip yet
       return;
     }
+    const slipUrl = claimed.url;
 
     console.log(`[print-agent] printing order ${orderNumber}...`);
     const res = await fetch(slipUrl);
@@ -468,12 +475,20 @@ async function printQueuedLabels() {
         const { printShippingLabel } = await import('./label-print.mjs');
         const fileToPrint = fs.existsSync(savedFile) ? savedFile : null;
         const result = await printShippingLabel({ file: fileToPrint, orderNumber: row.order_number, force: true });
-        
-        await supabase.from('ebay_webhook_events').delete().eq('notification_id', row.notification_id);
+
         if (result.printed) {
+          await supabase.from('ebay_webhook_events').delete().eq('notification_id', row.notification_id);
           console.log(`[print-agent] reprinted queued label ${row.order_number}`);
           printAlerts.done('label', row.order_number);
+        } else if (isMissingLabelPdf(result.reason)) {
+          // Drop the queue row so a later poll does not reprint after the
+          // watcher already sent it. Keep the expectation: if the PDF appears
+          // in the inbox, the watcher prints it and calls done('label', order).
+          // If it never appears, the watchdog alerts once after the delay.
+          await supabase.from('ebay_webhook_events').delete().eq('notification_id', row.notification_id);
+          console.log(`[print-agent] queued label ${row.order_number} waiting for PDF`);
         } else {
+          await supabase.from('ebay_webhook_events').delete().eq('notification_id', row.notification_id);
           console.log(`[print-agent] queued label ${row.order_number} failed: ${result.reason}`);
           await printAlerts.fail('label', row.order_number, result.reason || 'label was not printed');
         }
