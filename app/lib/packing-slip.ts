@@ -133,8 +133,13 @@ function starPath(outerR: number, innerR = outerR * 0.45, points = 5): string {
   return `${parts.join(' ')} Z`;
 }
 
-function drawStar(page: PDFPage, cx: number, cy: number, outerR: number) {
-  page.drawSvgPath(starPath(outerR), { x: cx, y: cy, color: rgb(0, 0, 0) });
+function drawStar(page: PDFPage, cx: number, cy: number, outerR: number, rotationDeg = 0) {
+  page.drawSvgPath(starPath(outerR), {
+    x: cx,
+    y: cy,
+    color: rgb(0, 0, 0),
+    rotate: degrees(rotationDeg),
+  });
 }
 
 function drawDiamond(page: PDFPage, cx: number, cy: number, r: number) {
@@ -160,70 +165,117 @@ function drawFlourish(page: PDFPage, x1: number, x2: number, cy: number) {
 }
 
 /**
- * Certificate-style plaque in the header's empty top-left: double black border,
- * flanking stars, bold "REPEAT BUYER", a large order count, and "ORDERS" in small caps.
- * Sized to sit beside the logo and store name without adding header height.
+ * Place `text` along the upper arc of a circle, each glyph rotated so its top
+ * points outward. `radius` is the baseline radius. Returns the start (left,
+ * larger) and end (right, smaller) angles in radians, for placing rim stars.
+ */
+function drawTextOnArc(
+  page: PDFPage,
+  font: PDFFont,
+  text: string,
+  cx: number,
+  cy: number,
+  radius: number,
+  size: number,
+  tracking = 0
+): { start: number; end: number } {
+  const ink = rgb(0, 0, 0);
+  const chars = Array.from(text);
+  const glyphW = chars.map((ch) => font.widthOfTextAtSize(ch, size));
+  const total = glyphW.reduce((a, b) => a + b, 0) + tracking * Math.max(0, chars.length - 1);
+  let angle = Math.PI / 2 + total / radius / 2;
+  const start = angle;
+  for (let i = 0; i < chars.length; i++) {
+    const w = glyphW[i];
+    angle -= w / 2 / radius;
+    if (chars[i] !== ' ') {
+      const rot = angle - Math.PI / 2;
+      page.drawText(chars[i], {
+        x: cx + radius * Math.cos(angle) - (w / 2) * Math.cos(rot),
+        y: cy + radius * Math.sin(angle) - (w / 2) * Math.sin(rot),
+        size,
+        font,
+        color: ink,
+        rotate: degrees((rot * 180) / Math.PI),
+      });
+    }
+    angle -= w / 2 / radius;
+    if (i < chars.length - 1) angle -= tracking / radius;
+  }
+  return { start, end: angle };
+}
+
+function wrapAngle(a: number): number {
+  const tau = Math.PI * 2;
+  return ((a % tau) + tau) % tau;
+}
+
+/**
+ * Round seal in the header's empty top-left: double black rings, "REPEAT BUYER"
+ * curved along the upper rim, filled stars around the lower rim, a large order
+ * count in the center, and "ORDERS" under it. Pure black vectors for the Canon.
+ * `outerR` is the radius to the outside of the outer stroke.
  */
 function drawRepeatBuyerBadge(
   page: PDFPage,
   fontBold: PDFFont,
-  x: number,
-  yBottom: number,
-  w: number,
-  h: number,
+  cx: number,
+  cy: number,
+  outerR: number,
   orderCount: number,
   title: string
 ) {
   const ink = rgb(0, 0, 0);
-  page.drawRectangle({ x, y: yBottom, width: w, height: h, borderColor: ink, borderWidth: 2 });
-  const inset = 3.1;
-  page.drawRectangle({
-    x: x + inset,
-    y: yBottom + inset,
-    width: w - inset * 2,
-    height: h - inset * 2,
-    borderColor: ink,
-    borderWidth: 0.85,
-  });
+  const outerStroke = 2;
+  const innerStroke = 0.9;
+  const outer = outerR - outerStroke / 2;
+  const inner = outerR - 10.5;
+  page.drawCircle({ x: cx, y: cy, size: outer, borderColor: ink, borderWidth: outerStroke });
+  page.drawCircle({ x: cx, y: cy, size: inner, borderColor: ink, borderWidth: innerStroke });
 
-  const chrome = inset + 0.85 / 2 + 2.2;
-  const innerTop = yBottom + h - chrome;
-  const innerBottom = yBottom + chrome;
-  const cx = x + w / 2;
+  // Band between the rings: text + stars sit in the middle of it, baseline
+  // inset so cap-height stays inside the outer stroke.
+  const bandOuter = outer - outerStroke / 2;
+  const bandInner = inner + innerStroke / 2;
+  const bandMid = (bandOuter + bandInner) / 2;
+  const titleSize = 7.5;
+  const cap = 0.72;
+  const rBaseline = bandMid - (titleSize * cap) / 2;
+  const { start, end } = drawTextOnArc(page, fontBold, title, cx, cy, rBaseline, titleSize, 0.35);
 
-  const titleSize = 11;
-  const titleW = fontBold.widthOfTextAtSize(title, titleSize);
-  const titleBaseline = innerTop - titleSize + 2.2;
-  const starR = 4.2;
-  const starGap = 3.0;
-  const starCy = titleBaseline + titleSize * 0.32;
-  page.drawText(title, {
-    x: cx - titleW / 2,
-    y: titleBaseline,
-    size: titleSize,
-    font: fontBold,
-    color: ink,
-  });
-  // Keep flanking stars inside the inner border.
-  const starX1 = cx - titleW / 2 - starGap - starR;
-  const starX2 = cx + titleW / 2 + starGap + starR;
-  const starMin = x + chrome + starR;
-  const starMax = x + w - chrome - starR;
-  if (starX1 >= starMin && starX2 <= starMax) {
-    drawStar(page, starX1, starCy, starR);
-    drawStar(page, starX2, starCy, starR);
+  const starR = 2.5;
+  const rStar = bandMid;
+  const margin = 14 * (Math.PI / 180);
+  const a0 = wrapAngle(end - margin);
+  const a1 = wrapAngle(start + margin);
+  const sweep = wrapAngle(a0 - a1);
+  const starCount = 8;
+  for (let i = 0; i < starCount; i++) {
+    const a = wrapAngle(a0 - ((i + 0.5) / starCount) * sweep);
+    drawStar(
+      page,
+      cx + rStar * Math.cos(a),
+      cy + rStar * Math.sin(a),
+      starR,
+      ((a - Math.PI / 2) * 180) / Math.PI
+    );
   }
 
-  const orders = 'ORDERS';
-  const ordersSize = 8;
   const n = String(orderCount);
-  const nSize = 16;
-  const gap = 3;
-  const blockH = nSize * 0.72 + gap + ordersSize;
-  const spaceTop = titleBaseline - 2;
-  const mid = (spaceTop + innerBottom) / 2;
-  const nBaseline = mid + blockH / 2 - nSize * 0.72;
-  const ordersBaseline = mid - blockH / 2;
+  const innerUsable = (inner - innerStroke / 2) * 2 * 0.78;
+  const nWidthAt10 = fontBold.widthOfTextAtSize(n, 10);
+  const nPreferred = n.length <= 1 ? 20 : n.length === 2 ? 17 : 15;
+  const nSize = Math.max(10, Math.min(nPreferred, (10 * innerUsable) / Math.max(nWidthAt10, 0.01)));
+  const orders = 'ORDERS';
+  const ordersWidthAt10 = fontBold.widthOfTextAtSize(orders, 10);
+  const ordersSize = Math.max(6.5, Math.min(7, (10 * innerUsable) / Math.max(ordersWidthAt10, 0.01)));
+  const gap = 2.4;
+  const blockH = nSize * cap + gap + ordersSize * cap;
+  // Shift the block a little above geometric center so it doesn't sit on the
+  // inner ring, and so the empty upper half of the disc doesn't unbalance it.
+  const lift = 2.2;
+  const nBaseline = cy + lift + blockH / 2 - nSize * cap;
+  const ordersBaseline = nBaseline - gap - ordersSize * cap;
   page.drawText(n, {
     x: cx - fontBold.widthOfTextAtSize(n, nSize) / 2,
     y: nBaseline,
@@ -355,21 +407,20 @@ async function drawSlip(
     });
   }
 
-  // Repeat-buyer plaque in the empty top-left of the header (adds no header
+  // Repeat-buyer seal in the empty top-left of the header (adds no header
   // height). Pure black vector shapes so it stays clear on a B&W Canon print.
   const repeatCount = order.repeatBuyerOrders ?? 0;
   const isRepeat = repeatCount >= 2;
+  y = Math.min(storeNameY, headerTop - qrSize - 12) - 12;
   if (isRepeat) {
     const label = repeatBuyerLabel(repeatCount);
     const nameLeft = centerX(fontBold, order.storeName, storeNameSize, centerLineX);
     const logoLeft = logoImage ? centerLineX - logoSize / 2 : Infinity;
-    const badgeRoom = Math.min(nameLeft, logoLeft) - 8 - M;
-    const badgeW = Math.max(72, Math.min(126, badgeRoom));
-    const badgeH = 48;
-    drawRepeatBuyerBadge(page, fontBold, M, headerTop - badgeH, badgeW, badgeH, repeatCount, label.badge);
+    const maxD = Math.min(Math.min(nameLeft, logoLeft) - 6 - M, headerTop - y - 3);
+    const diameter = Math.max(52, Math.min(60, maxD));
+    const outerR = diameter / 2;
+    drawRepeatBuyerBadge(page, fontBold, M + outerR, headerTop - outerR, outerR, repeatCount, label.badge);
   }
-
-  y = Math.min(storeNameY, headerTop - qrSize - 12) - 12;
 
   page.drawLine({ start: { x: M, y }, end: { x: pageW - M, y }, thickness: 1.25, color: accent });
   if (isRepeat) {
