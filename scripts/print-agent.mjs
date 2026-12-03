@@ -8,6 +8,7 @@ import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { orderNumberForLabel, scanNewLabels } from './label-print.mjs';
 import { resolveQueuePollMs, resubscribeDelayMs, isChannelFailure } from './print-agent-config.mjs';
+import { printAlerts } from './print-alerts.mjs';
 
 // -----------------------------------------------------------------------
 // Local packing-slip print agent.
@@ -26,12 +27,19 @@ import { resolveQueuePollMs, resubscribeDelayMs, isChannelFailure } from './prin
 // PRINT_QUEUE_POLL_MS). ebay_webhook_events is NOT on Realtime, so a reprint
 // request can take up to ~60 s to start printing.
 //
+// Discord: the agent does NOT post when a print succeeds. It posts one alert when
+// a print fails, or when an expected print has not finished within
+// PRINT_ALERT_AFTER_MS (default 5 min, minimum 2 min). See print-alerts.mjs.
+//
 // Required env vars (reads from .env.local in the repo root):
 //   NEXT_PUBLIC_SUPABASE_URL
 //   SUPABASE_SERVICE_KEY
 //   PRINTER_NAME   — exact Windows printer name (Settings > Printers & Scanners)
 //   SUMATRA_PATH   — path to SumatraPDF.exe (https://www.sumatrapdfreader.org,
 //                    portable build, no install needed)
+// Optional:
+//   DISCORD_WEBHOOK_URL    — where print-failure alerts go (none sent if unset)
+//   PRINT_ALERT_AFTER_MS   — how long a print may take before alerting (default 300000)
 //
 // Run with: node scripts/print-agent.mjs   (leave the window open, or wire
 // it to Task Scheduler "at log on" with "restart on failure" to survive
@@ -54,22 +62,9 @@ const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
 const PRINTER_NAME = process.env.PRINTER_NAME;
 const SUMATRA_PATH = process.env.SUMATRA_PATH;
-const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
-
-async function discordNotify(message) {
-  console.log(`[discord] Attempting to notify: ${message}`);
-  console.log(`[discord] URL is ${DISCORD_WEBHOOK_URL ? 'set' : 'NOT SET'}`);
-  if (!DISCORD_WEBHOOK_URL) return;
-  try {
-    const res = await fetch(DISCORD_WEBHOOK_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: message })
-    });
-    console.log(`[discord] Sent, status: ${res.status}`);
-  } catch (err) {
-    console.error('[discord]', err.message);
-  }
+function shortTitle(title) {
+  const t = String(title || '').replace(/\s+/g, ' ').trim();
+  return t.length > 70 ? `${t.slice(0, 69)}…` : t;
 }
 
 const requiredEnvVars = { SUPABASE_URL, SUPABASE_KEY, PRINTER_NAME };
@@ -148,7 +143,10 @@ async function printOrder(orderNumber) {
   printing.add(orderNumber);
   try {
     const slipUrl = await claimOrder(orderNumber);
-    if (!slipUrl) return; // nothing to do — already printed or no slip yet
+    if (!slipUrl) {
+      printAlerts.done('slip', orderNumber); // already printed elsewhere, or no slip yet
+      return;
+    }
 
     console.log(`[print-agent] printing order ${orderNumber}...`);
     const res = await fetch(slipUrl);
@@ -162,9 +160,10 @@ async function printOrder(orderNumber) {
     fs.unlinkSync(tempFile);
 
     console.log(`[print-agent] printed order ${orderNumber}`);
-    await discordNotify(`🖨️ Packing slip printed for order ${orderNumber}`);
+    printAlerts.done('slip', orderNumber);
   } catch (err) {
     console.error(`[print-agent] failed to print order ${orderNumber}:`, err.message || err);
+    await printAlerts.fail('slip', orderNumber, err);
     // Roll back the claim so it gets retried (next realtime event, or next startup catch-up).
     await supabase.from('ebay_sales').update({ printed_at: null }).eq('order_number', orderNumber);
   } finally {
@@ -175,12 +174,15 @@ async function printOrder(orderNumber) {
 async function catchUpPending() {
   const { data, error } = await supabase
     .from('ebay_sales')
-    .select('order_number')
+    .select('order_number, item_title, packing_slip_generated_at')
     .not('packing_slip_url', 'is', null)
     .is('printed_at', null);
   if (error) {
     console.error('[print-agent] catch-up query failed:', error.message);
     return;
+  }
+  for (const r of data ?? []) {
+    printAlerts.expect('slip', r.order_number, { expectedAt: r.packing_slip_generated_at, detail: shortTitle(r.item_title) });
   }
   const orders = [...new Set((data ?? []).map((r) => r.order_number))];
   if (orders.length > 0) {
@@ -194,6 +196,7 @@ async function catchUpPending() {
 let realtimeChannel = null;
 let resubscribeTimer = null;
 let resubscribeAttempts = 0;
+let realtimeWasDown = false;
 
 function scheduleResubscribe(reason) {
   if (resubscribeTimer) return; // one pending rejoin at a time
@@ -221,6 +224,7 @@ function subscribe() {
       (payload) => {
         const row = payload.new;
         if (row.packing_slip_url && !row.printed_at) {
+          printAlerts.expect('slip', row.order_number, { expectedAt: row.packing_slip_generated_at, detail: shortTitle(row.item_title) });
           printOrder(row.order_number);
         }
       }
@@ -230,7 +234,16 @@ function subscribe() {
       if (channel !== realtimeChannel) return; // stale channel
       if (status === 'SUBSCRIBED') {
         resubscribeAttempts = 0;
+        printAlerts.done('realtime', 'channel');
+        if (realtimeWasDown) {
+          realtimeWasDown = false;
+          // Slips generated while the channel was down never arrived as events; pick them up now.
+          catchUpPending().catch((err) => console.error('[print-agent] catch-up after rejoin:', err.message || err));
+        }
       } else if (isChannelFailure(status)) {
+        realtimeWasDown = true;
+        printAlerts.expect('realtime', 'channel');
+        printAlerts.note('realtime', 'channel', `realtime status ${status}`);
         scheduleResubscribe(status);
       }
     });
@@ -258,7 +271,7 @@ async function printSlipFromSite(orderNumber) {
       await printPdf(tempFile);
       fs.unlinkSync(tempFile);
       console.log(`[print-agent] reprinted downloaded slip for ${orderNumber}`);
-      await discordNotify(`🖨️ Packing slip reprinted for order ${orderNumber}`);
+      printAlerts.done('slip', orderNumber);
       return;
     } catch (err) {
       console.error(`[print-agent] failed to download existing slip for ${orderNumber}, falling back to local generation:`, err.message);
@@ -278,7 +291,7 @@ async function printSlipFromSite(orderNumber) {
     child.on('error', reject);
     child.on('exit', (code) => {
       if (code === 0) {
-        discordNotify(`🖨️ Packing slip generated and printed for order ${orderNumber}`);
+        printAlerts.done('slip', orderNumber);
         resolve();
       }
       else reject(new Error(err.trim() || `print exited ${code}`));
@@ -304,7 +317,12 @@ const slipSite = http.createServer(async (req, res) => {
       res.end('Missing order');
       return;
     }
-    await printSlipFromSite(orderNumber);
+    try {
+      await printSlipFromSite(orderNumber);
+    } catch (err) {
+      await printAlerts.fail('slip', orderNumber, err);
+      throw err;
+    }
     const safe = escapeHtml(orderNumber);
     const printer = escapeHtml(PRINTER_NAME);
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -344,6 +362,7 @@ async function printSlipOnce(orderNumber) {
   try {
     if (await printedRecently(orderNumber)) {
       console.log(`[print-agent] packing slip for ${orderNumber} already sent`);
+      printAlerts.done('slip', orderNumber);
       return;
     }
     await printSlipFromSite(orderNumber);
@@ -371,6 +390,7 @@ async function printSlipsForNewLabels() {
       await printSlipOnce(orderNumber);
     } catch (err) {
       console.error(`[print-agent] packing slip for ${orderNumber}: ${err.message || err}`);
+      await printAlerts.fail('slip', orderNumber, err);
     }
   }
 }
@@ -383,7 +403,7 @@ async function printQueuedSlips() {
   try {
     const { data, error } = await supabase
       .from('ebay_webhook_events')
-      .select('notification_id, order_number')
+      .select('notification_id, order_number, received_at')
       .eq('topic', 'PACKING_SLIP_PRINT')
       .order('received_at', { ascending: true })
       .limit(5);
@@ -398,6 +418,7 @@ async function printQueuedSlips() {
         continue;
       }
       seen.add(row.order_number);
+      printAlerts.expect('slip', row.order_number, { expectedAt: row.received_at, detail: 'reprint' });
       try {
         await printSlipFromSite(row.order_number);
         await supabase.from('ebay_webhook_events').delete().eq('notification_id', row.notification_id);
@@ -407,6 +428,9 @@ async function printQueuedSlips() {
         console.error(`[print-agent] queued slip ${row.order_number}: ${message}`);
         if (/No sales found/.test(message)) {
           await supabase.from('ebay_webhook_events').delete().eq('notification_id', row.notification_id);
+          printAlerts.done('slip', row.order_number); // bogus request, nothing to print
+        } else {
+          await printAlerts.fail('slip', row.order_number, err);
         }
       }
     }
@@ -422,7 +446,7 @@ async function printQueuedLabels() {
   try {
     const { data, error } = await supabase
       .from('ebay_webhook_events')
-      .select('notification_id, order_number')
+      .select('notification_id, order_number, received_at')
       .eq('topic', 'SHIPPING_LABEL_PRINT')
       .order('received_at', { ascending: true })
       .limit(5);
@@ -437,6 +461,7 @@ async function printQueuedLabels() {
         continue;
       }
       seen.add(row.order_number);
+      printAlerts.expect('label', row.order_number, { expectedAt: row.received_at, detail: 'reprint' });
       try {
         const repoRoot = process.cwd();
         const savedFile = path.join(repoRoot, 'labels', 'saved', `${row.order_number}.pdf`);
@@ -447,11 +472,14 @@ async function printQueuedLabels() {
         await supabase.from('ebay_webhook_events').delete().eq('notification_id', row.notification_id);
         if (result.printed) {
           console.log(`[print-agent] reprinted queued label ${row.order_number}`);
+          printAlerts.done('label', row.order_number);
         } else {
           console.log(`[print-agent] queued label ${row.order_number} failed: ${result.reason}`);
+          await printAlerts.fail('label', row.order_number, result.reason || 'label was not printed');
         }
       } catch (err) {
         console.error(`[print-agent] queued label ${row.order_number}: ${err.message || String(err)}`);
+        await printAlerts.fail('label', row.order_number, err);
       }
     }
   } finally {
@@ -520,6 +548,11 @@ function cleanupSavedLabels() {
     console.error('[label] cleanup error:', err.message);
   }
 }
+
+// Print watchdog: local check only (no Supabase), alerts once per overdue print.
+setInterval(() => {
+  printAlerts.sweep().catch((err) => console.error('[print-alert] sweep:', err.message || err));
+}, 30 * 1000);
 
 setInterval(cleanupSavedLabels, 60 * 60 * 1000);
 cleanupSavedLabels();

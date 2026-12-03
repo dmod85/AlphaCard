@@ -5,6 +5,7 @@ import path from 'path';
 import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
+import { printAlerts } from './print-alerts.mjs';
 
 // Prints a carrier shipping label onto the Bluetooth thermal printer
 // (Y41BT / KNAON, 100mm x 150mm). Packing slips stay on the Canon.
@@ -21,24 +22,6 @@ import { createClient } from '@supabase/supabase-js';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STATE_PATH = path.join(repoRoot, 'logs', 'printed-labels.json');
 const FIT_SCRIPT = path.join(repoRoot, 'scripts', 'fit-shipping-label.py');
-
-async function discordNotify(message) {
-    loadEnvLocal();
-    const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
-    console.log(`[discord-label] Attempting to notify: ${message}`);
-    console.log(`[discord-label] URL is ${webhookUrl ? 'set' : 'NOT SET'}`);
-    if (!webhookUrl) return;
-    try {
-        const res = await fetch(webhookUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content: message })
-        });
-        console.log(`[discord-label] Sent, status: ${res.status}`);
-    } catch (err) {
-        console.error('[discord-label]', err.message);
-    }
-}
 
 function loadEnvLocal() {
     const envPath = path.join(repoRoot, '.env.local');
@@ -379,6 +362,7 @@ export async function scanNewLabels() {
                     state[filePath] = mtime; // Old file — skip it
                 } else {
                     labelWaiting.set(filePath, { size, mtime }); // Recent — queue it
+                    printAlerts.expect('label', path.basename(filePath), { expectedAt: mtime, detail: 'new label file' });
                 }
                 continue;
             }
@@ -395,6 +379,7 @@ export async function scanNewLabels() {
             });
             if (decision.type === 'wait') {
                 labelWaiting.set(filePath, decision.pending);
+                printAlerts.expect('label', path.basename(filePath), { detail: 'new label file' });
                 continue;
             }
             labelWaiting.delete(filePath);
@@ -402,6 +387,7 @@ export async function scanNewLabels() {
             if (decision.type === 'seen') continue;
             if (decision.type === 'duplicate') {
                 state[filePath] = mtime;
+                printAlerts.done('label', path.basename(filePath)); // same PDF already printed
                 continue;
             }
             let result;
@@ -409,12 +395,14 @@ export async function scanNewLabels() {
                 result = await printShippingLabel({ file: filePath, force: false });
             } catch (err) {
                 console.error(`[label] failed to print ${path.basename(filePath)}:`, err.message || err);
+                await printAlerts.fail('label', path.basename(filePath), err, { detail: 'new label file' });
                 state[filePath] = mtime; // Mark as seen so it doesn't loop forever
                 continue;
             }
             
             if (result.printed) {
                 printedFiles.push(filePath);
+                printAlerts.done('label', path.basename(filePath));
                 let doneMtime = mtime;
                 try { doneMtime = fs.statSync(filePath).mtimeMs; } catch { /* keep the mtime we printed */ }
                 state[filePath] = doneMtime;
@@ -428,18 +416,26 @@ export async function scanNewLabels() {
                         fs.mkdirSync(savedDir, { recursive: true });
                         fs.copyFileSync(filePath, path.join(savedDir, `${orderNum}.pdf`));
                         console.log(`[label] saved label for order ${orderNum}`);
-                        await discordNotify(`🏷️ Shipping label printed for order ${orderNum}`);
-                    } else {
-                        await discordNotify(`🏷️ Shipping label printed: ${path.basename(filePath)} (Order unknown)`);
+                        printAlerts.done('label', orderNum);
                     }
                 } catch (e) {
+                    // The label itself printed; only the reprint copy / order match failed. Log only.
                     console.error(`[label] failed to save label for reprinting:`, e.message || e);
-                    await discordNotify(`🏷️ Shipping label printed: ${path.basename(filePath)} (Order matching failed)`);
                 }
             } else if (result.reason && /not a carrier/.test(result.reason)) {
                 state[filePath] = mtime;
+                printAlerts.done('label', path.basename(filePath)); // not a shipping label, nothing to print
             } else if (result.reason) {
                 console.error(`[label] ${path.basename(filePath)}: ${result.reason}`);
+                await printAlerts.fail('label', path.basename(filePath), result.reason, { detail: 'new label file' });
+            }
+        }
+        // A label file that disappeared before it printed is no longer expected.
+        const present = new Set(files.map((f) => path.basename(f)));
+        for (const waitingPath of labelWaiting.keys()) {
+            if (!present.has(path.basename(waitingPath))) {
+                labelWaiting.delete(waitingPath);
+                printAlerts.done('label', path.basename(waitingPath));
             }
         }
         writeState(state);
