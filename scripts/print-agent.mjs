@@ -7,6 +7,7 @@ import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { orderNumberForLabel, scanNewLabels } from './label-print.mjs';
+import { wasPrintedWithin, SLIP_DEDUPE_MS } from './label-match.mjs';
 import { resolveQueuePollMs, resubscribeDelayMs, isChannelFailure } from './print-agent-config.mjs';
 import { printAlerts } from './print-alerts.mjs';
 import { isMissingLabelPdf } from './print-watchdog.mjs';
@@ -357,7 +358,9 @@ async function printedRecently(orderNumber) {
     .not('printed_at', 'is', null)
     .limit(1);
   if (error || !data?.length || !data[0].printed_at) return false;
-  return Date.now() - new Date(data[0].printed_at).getTime() < 10 * 60 * 1000;
+  // Short window so a label that arrives with a brand-new (webhook) slip
+  // does not print that slip twice. A re-dropped label later still reprints.
+  return wasPrintedWithin(data[0].printed_at, Date.now(), SLIP_DEDUPE_MS);
 }
 
 // The ship webhook prints a slip as soon as the slip URL is saved. The label
@@ -394,6 +397,7 @@ async function printSlipsForNewLabels() {
       continue;
     }
     try {
+      printAlerts.expect('slip', orderNumber, { detail: 'with label' });
       await printSlipOnce(orderNumber);
     } catch (err) {
       console.error(`[print-agent] packing slip for ${orderNumber}: ${err.message || err}`);

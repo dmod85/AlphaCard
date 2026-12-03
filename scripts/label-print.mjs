@@ -6,6 +6,7 @@ import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { printAlerts } from './print-alerts.mjs';
+import { extractLabelKeys, pickBestLabelMatch, LABEL_SALES_SCAN_LIMIT } from './label-match.mjs';
 
 // Prints a carrier shipping label onto the Bluetooth thermal printer
 // (Y41BT / KNAON, 100mm x 150mm). Packing slips stay on the Canon.
@@ -458,29 +459,44 @@ function salesClient() {
     });
 }
 
-async function matchLabelToOrder(filePath) {
-    const compact = `${path.basename(filePath)}\n${await pdfText(filePath)}`.replace(/\s+/g, '').toUpperCase();
-    const { data, error } = await salesClient()
-        .from('ebay_sales')
-        .select('order_number, tracking_number, printed_at, sale_date, ship_to_name, buyer')
-        .order('sale_date', { ascending: false })
-        .limit(80);
-    if (error) throw new Error(error.message);
-    const hits = [];
-    for (const row of data ?? []) {
-        const tracking = String(row.tracking_number || '').replace(/\s+/g, '').toUpperCase();
-        const orderNumber = String(row.order_number || '').replace(/\s+/g, '').toUpperCase();
-        const name = String(row.ship_to_name || row.buyer || '').toUpperCase().replace(/[^A-Z]/g, '');
-        let score = 0;
-        if (orderNumber && compact.includes(orderNumber)) score = 3;
-        else if (tracking.length >= 8 && compact.includes(tracking)) score = 3;
-        else if (name.length >= 8 && compact.includes(name)) score = 2;
-        if (!score) continue;
-        if (row.printed_at && Date.now() - new Date(row.printed_at).getTime() < 10 * 60 * 1000) continue;
-        hits.push({ orderNumber: row.order_number, score, sale: row.sale_date || '' });
+async function fetchSalesByKeys(client, select, compact) {
+    const { orderNumbers, trackings } = extractLabelKeys(compact);
+    const extra = [];
+    if (orderNumbers.length) {
+        const { data, error } = await client.from('ebay_sales').select(select).in('order_number', orderNumbers);
+        if (error) throw new Error(error.message);
+        extra.push(...(data ?? []));
     }
-    hits.sort((a, b) => b.score - a.score || (a.sale < b.sale ? 1 : -1));
-    return hits[0]?.orderNumber ?? null;
+    if (trackings.length) {
+        const { data, error } = await client.from('ebay_sales').select(select).in('tracking_number', trackings);
+        if (error) throw new Error(error.message);
+        extra.push(...(data ?? []));
+    }
+    return extra;
+}
+
+async function matchLabelToOrder(filePath) {
+    // Do not skip already-printed sales here. A re-dropped label should still
+    // resolve to its order so the agent can reprint the packing slip.
+    const compact = `${path.basename(filePath)}\n${await pdfText(filePath)}`.replace(/\s+/g, '').toUpperCase();
+    const client = salesClient();
+    const select = 'order_number, tracking_number, printed_at, sale_date, ship_to_name, buyer';
+    const { data, error } = await client
+        .from('ebay_sales')
+        .select(select)
+        .order('sale_date', { ascending: false })
+        .limit(LABEL_SALES_SCAN_LIMIT);
+    if (error) throw new Error(error.message);
+    const keyed = await fetchSalesByKeys(client, select, compact);
+    const seen = new Set();
+    const rows = [];
+    for (const row of [...keyed, ...(data ?? [])]) {
+        const id = `${row.order_number}|${row.tracking_number || ''}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        rows.push(row);
+    }
+    return pickBestLabelMatch(rows, compact);
 }
 
 function syncRecentOrders() {
