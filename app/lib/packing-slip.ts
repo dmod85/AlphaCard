@@ -118,6 +118,168 @@ async function embedQrCode(pdfDoc: PDFDocument, data: string) {
   }
 }
 
+
+/**
+ * Filled 5-point star (vector polygon). Path is in local SVG coordinates and
+ * drawn at (cx, cy): pdf-lib's drawSvgPath flips Y, so -90° is the upward tip.
+ */
+function starPath(outerR: number, innerR = outerR * 0.45, points = 5): string {
+  const parts: string[] = [];
+  for (let i = 0; i < points * 2; i++) {
+    const r = i % 2 === 0 ? outerR : innerR;
+    const a = -Math.PI / 2 + (i * Math.PI) / points;
+    parts.push(`${i === 0 ? 'M' : 'L'} ${(r * Math.cos(a)).toFixed(3)} ${(r * Math.sin(a)).toFixed(3)}`);
+  }
+  return `${parts.join(' ')} Z`;
+}
+
+function drawStar(page: PDFPage, cx: number, cy: number, outerR: number) {
+  page.drawSvgPath(starPath(outerR), { x: cx, y: cy, color: rgb(0, 0, 0) });
+}
+
+function drawDiamond(page: PDFPage, cx: number, cy: number, r: number) {
+  page.drawSvgPath(`M 0 ${r} L ${r} 0 L 0 ${-r} L ${-r} 0 Z`, { x: cx, y: cy, color: rgb(0, 0, 0) });
+}
+
+/** Horizontal rule broken by a filled diamond at its midpoint. Lines stay at 1pt so they don't vanish on the Canon. */
+function drawFlourish(page: PDFPage, x1: number, x2: number, cy: number) {
+  const ink = rgb(0, 0, 0);
+  const left = Math.min(x1, x2);
+  const right = Math.max(x1, x2);
+  if (right - left < 12) return;
+  const mid = (left + right) / 2;
+  const diamondR = 2.6;
+  const gap = 3.4;
+  if (mid - gap - left >= 4) {
+    page.drawLine({ start: { x: left, y: cy }, end: { x: mid - gap, y: cy }, thickness: 1, color: ink });
+  }
+  if (right - mid - gap >= 4) {
+    page.drawLine({ start: { x: mid + gap, y: cy }, end: { x: right, y: cy }, thickness: 1, color: ink });
+  }
+  drawDiamond(page, mid, cy, diamondR);
+}
+
+/**
+ * Certificate-style plaque in the header's empty top-left: double black border,
+ * flanking stars, bold "REPEAT BUYER", a large order count, and "ORDERS" in small caps.
+ * Sized to sit beside the logo and store name without adding header height.
+ */
+function drawRepeatBuyerBadge(
+  page: PDFPage,
+  fontBold: PDFFont,
+  x: number,
+  yBottom: number,
+  w: number,
+  h: number,
+  orderCount: number,
+  title: string
+) {
+  const ink = rgb(0, 0, 0);
+  page.drawRectangle({ x, y: yBottom, width: w, height: h, borderColor: ink, borderWidth: 2 });
+  const inset = 3.1;
+  page.drawRectangle({
+    x: x + inset,
+    y: yBottom + inset,
+    width: w - inset * 2,
+    height: h - inset * 2,
+    borderColor: ink,
+    borderWidth: 0.85,
+  });
+
+  const chrome = inset + 0.85 / 2 + 2.2;
+  const innerTop = yBottom + h - chrome;
+  const innerBottom = yBottom + chrome;
+  const cx = x + w / 2;
+
+  const titleSize = 11;
+  const titleW = fontBold.widthOfTextAtSize(title, titleSize);
+  const titleBaseline = innerTop - titleSize + 2.2;
+  const starR = 4.2;
+  const starGap = 3.0;
+  const starCy = titleBaseline + titleSize * 0.32;
+  page.drawText(title, {
+    x: cx - titleW / 2,
+    y: titleBaseline,
+    size: titleSize,
+    font: fontBold,
+    color: ink,
+  });
+  // Keep flanking stars inside the inner border.
+  const starX1 = cx - titleW / 2 - starGap - starR;
+  const starX2 = cx + titleW / 2 + starGap + starR;
+  const starMin = x + chrome + starR;
+  const starMax = x + w - chrome - starR;
+  if (starX1 >= starMin && starX2 <= starMax) {
+    drawStar(page, starX1, starCy, starR);
+    drawStar(page, starX2, starCy, starR);
+  }
+
+  const orders = 'ORDERS';
+  const ordersSize = 8;
+  const n = String(orderCount);
+  const nSize = 16;
+  const gap = 3;
+  const blockH = nSize * 0.72 + gap + ordersSize;
+  const spaceTop = titleBaseline - 2;
+  const mid = (spaceTop + innerBottom) / 2;
+  const nBaseline = mid + blockH / 2 - nSize * 0.72;
+  const ordersBaseline = mid - blockH / 2;
+  page.drawText(n, {
+    x: cx - fontBold.widthOfTextAtSize(n, nSize) / 2,
+    y: nBaseline,
+    size: nSize,
+    font: fontBold,
+    color: ink,
+  });
+  page.drawText(orders, {
+    x: cx - fontBold.widthOfTextAtSize(orders, ordersSize) / 2,
+    y: ordersBaseline,
+    size: ordersSize,
+    font: fontBold,
+    color: ink,
+  });
+}
+
+/** Thank-you banner just under the header rule: italic line between diamond flourishes, plus a 5-star row at 5+ orders. */
+function drawThankYouBanner(
+  page: PDFPage,
+  fontItalic: PDFFont,
+  left: number,
+  right: number,
+  ruleY: number,
+  orderCount: number
+): number {
+  const ink = rgb(0, 0, 0);
+  const thanks = 'Thank you for being a repeat buyer!';
+  const size = 9.5;
+  const textW = fontItalic.widthOfTextAtSize(thanks, size);
+  const cx = (left + right) / 2;
+  let cursor = ruleY;
+
+  if (orderCount >= 5) {
+    cursor -= 10;
+    const count = 5;
+    const r = 3.7;
+    const spacing = 12;
+    const start = cx - ((count - 1) * spacing) / 2;
+    for (let i = 0; i < count; i++) drawStar(page, start + i * spacing, cursor + 2.4, r);
+    cursor -= 3;
+  }
+
+  const baseline = cursor - 12;
+  page.drawText(thanks, {
+    x: cx - textW / 2,
+    y: baseline,
+    size,
+    font: fontItalic,
+    color: ink,
+  });
+  const lineY = baseline + size * 0.32;
+  drawFlourish(page, left, cx - textW / 2 - 5, lineY);
+  drawFlourish(page, cx + textW / 2 + 5, right, lineY);
+  return baseline - 14;
+}
+
 function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
   const words = text.split(/\s+/).filter(Boolean);
   const lines: string[] = [];
@@ -193,59 +355,28 @@ async function drawSlip(
     });
   }
 
-  // Repeat-buyer badge: bold black bordered box in the empty top-left of the
-  // header (no extra height), so it is easy to spot when packing and still
-  // prints clearly in black and white.
+  // Repeat-buyer plaque in the empty top-left of the header (adds no header
+  // height). Pure black vector shapes so it stays clear on a B&W Canon print.
   const repeatCount = order.repeatBuyerOrders ?? 0;
   const isRepeat = repeatCount >= 2;
   if (isRepeat) {
     const label = repeatBuyerLabel(repeatCount);
     const nameLeft = centerX(fontBold, order.storeName, storeNameSize, centerLineX);
     const logoLeft = logoImage ? centerLineX - logoSize / 2 : Infinity;
-    const badgeRoom = Math.min(nameLeft, logoLeft) - 6 - M;
-    const badgeW = Math.max(60, Math.min(112, badgeRoom));
-    const fit = Math.min(1, (badgeW - 10) / fontBold.widthOfTextAtSize(label.badge, 11));
-    const topSize = 11 * fit;
-    const subSize = 13 * Math.min(1, (badgeW - 10) / fontBold.widthOfTextAtSize(label.detail, 13));
-    const badgeH = 36;
-    page.drawRectangle({
-      x: M,
-      y: headerTop - badgeH,
-      width: badgeW,
-      height: badgeH,
-      borderColor: rgb(0, 0, 0),
-      borderWidth: 2.5,
-    });
-    page.drawText(label.badge, {
-      x: M + badgeW / 2 - fontBold.widthOfTextAtSize(label.badge, topSize) / 2,
-      y: headerTop - 15,
-      size: topSize,
-      font: fontBold,
-      color: rgb(0, 0, 0),
-    });
-    page.drawText(label.detail, {
-      x: M + badgeW / 2 - fontBold.widthOfTextAtSize(label.detail, subSize) / 2,
-      y: headerTop - 30,
-      size: subSize,
-      font: fontBold,
-      color: rgb(0, 0, 0),
-    });
+    const badgeRoom = Math.min(nameLeft, logoLeft) - 8 - M;
+    const badgeW = Math.max(72, Math.min(126, badgeRoom));
+    const badgeH = 48;
+    drawRepeatBuyerBadge(page, fontBold, M, headerTop - badgeH, badgeW, badgeH, repeatCount, label.badge);
   }
 
   y = Math.min(storeNameY, headerTop - qrSize - 12) - 12;
 
   page.drawLine({ start: { x: M, y }, end: { x: pageW - M, y }, thickness: 1.25, color: accent });
   if (isRepeat) {
-    // Thank-you line near the top, just under the header rule (+7pt of height).
-    const thanks = 'Thank you for being a repeat buyer!';
-    page.drawText(thanks, {
-      x: centerX(fontBold, thanks, 9.5, centerLineX),
-      y: y - 11,
-      size: 9.5,
-      font: fontBold,
-      color: black,
-    });
-    y -= 11 + 14;
+    // Thank-you banner under the header rule. 5+ orders add a short star row
+    // (~+9pt); 2–4 orders add about the same height as the previous thank-you.
+    const fontItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanBoldItalic);
+    y = drawThankYouBanner(page, fontItalic, M, pageW - M, y, repeatCount);
   } else {
     y -= 18;
   }
