@@ -1,4 +1,5 @@
 import 'server-only';
+import { repeatBuyerLabel } from '@/app/lib/repeat-buyer';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -57,6 +58,12 @@ export interface PackingSlipOrder {
   items: PackingSlipItem[];
   storeName: string;
   storeUrl?: string | null;
+  /**
+   * Total orders this buyer has placed with the store, including this one.
+   * 2 or more prints the repeat-buyer badge and thank-you line; unset or 1
+   * leaves the slip unchanged.
+   */
+  repeatBuyerOrders?: number | null;
 }
 
 function fmt$(n: number | null | undefined): string {
@@ -109,6 +116,220 @@ async function embedQrCode(pdfDoc: PDFDocument, data: string) {
   } catch {
     return null;
   }
+}
+
+
+/**
+ * Filled 5-point star (vector polygon). Path is in local SVG coordinates and
+ * drawn at (cx, cy): pdf-lib's drawSvgPath flips Y, so -90° is the upward tip.
+ */
+function starPath(outerR: number, innerR = outerR * 0.45, points = 5): string {
+  const parts: string[] = [];
+  for (let i = 0; i < points * 2; i++) {
+    const r = i % 2 === 0 ? outerR : innerR;
+    const a = -Math.PI / 2 + (i * Math.PI) / points;
+    parts.push(`${i === 0 ? 'M' : 'L'} ${(r * Math.cos(a)).toFixed(3)} ${(r * Math.sin(a)).toFixed(3)}`);
+  }
+  return `${parts.join(' ')} Z`;
+}
+
+function drawStar(page: PDFPage, cx: number, cy: number, outerR: number, rotationDeg = 0) {
+  page.drawSvgPath(starPath(outerR), {
+    x: cx,
+    y: cy,
+    color: rgb(0, 0, 0),
+    rotate: degrees(rotationDeg),
+  });
+}
+
+function drawDiamond(page: PDFPage, cx: number, cy: number, r: number) {
+  page.drawSvgPath(`M 0 ${r} L ${r} 0 L 0 ${-r} L ${-r} 0 Z`, { x: cx, y: cy, color: rgb(0, 0, 0) });
+}
+
+/** Horizontal rule broken by a filled diamond at its midpoint. Lines stay at 1pt so they don't vanish on the Canon. */
+function drawFlourish(page: PDFPage, x1: number, x2: number, cy: number) {
+  const ink = rgb(0, 0, 0);
+  const left = Math.min(x1, x2);
+  const right = Math.max(x1, x2);
+  if (right - left < 12) return;
+  const mid = (left + right) / 2;
+  const diamondR = 2.6;
+  const gap = 3.4;
+  if (mid - gap - left >= 4) {
+    page.drawLine({ start: { x: left, y: cy }, end: { x: mid - gap, y: cy }, thickness: 1, color: ink });
+  }
+  if (right - mid - gap >= 4) {
+    page.drawLine({ start: { x: mid + gap, y: cy }, end: { x: right, y: cy }, thickness: 1, color: ink });
+  }
+  drawDiamond(page, mid, cy, diamondR);
+}
+
+/**
+ * Place `text` along the upper arc of a circle, each glyph rotated so its top
+ * points outward. `radius` is the baseline radius. Returns the start (left,
+ * larger) and end (right, smaller) angles in radians, for placing rim stars.
+ */
+function drawTextOnArc(
+  page: PDFPage,
+  font: PDFFont,
+  text: string,
+  cx: number,
+  cy: number,
+  radius: number,
+  size: number,
+  tracking = 0
+): { start: number; end: number } {
+  const ink = rgb(0, 0, 0);
+  const chars = Array.from(text);
+  const glyphW = chars.map((ch) => font.widthOfTextAtSize(ch, size));
+  const total = glyphW.reduce((a, b) => a + b, 0) + tracking * Math.max(0, chars.length - 1);
+  let angle = Math.PI / 2 + total / radius / 2;
+  const start = angle;
+  for (let i = 0; i < chars.length; i++) {
+    const w = glyphW[i];
+    angle -= w / 2 / radius;
+    if (chars[i] !== ' ') {
+      const rot = angle - Math.PI / 2;
+      page.drawText(chars[i], {
+        x: cx + radius * Math.cos(angle) - (w / 2) * Math.cos(rot),
+        y: cy + radius * Math.sin(angle) - (w / 2) * Math.sin(rot),
+        size,
+        font,
+        color: ink,
+        rotate: degrees((rot * 180) / Math.PI),
+      });
+    }
+    angle -= w / 2 / radius;
+    if (i < chars.length - 1) angle -= tracking / radius;
+  }
+  return { start, end: angle };
+}
+
+function wrapAngle(a: number): number {
+  const tau = Math.PI * 2;
+  return ((a % tau) + tau) % tau;
+}
+
+/**
+ * Round seal in the header's empty top-left: double black rings, "REPEAT BUYER"
+ * curved along the upper rim, filled stars around the lower rim, a large order
+ * count in the center, and "ORDERS" under it. Pure black vectors for the Canon.
+ * `outerR` is the radius to the outside of the outer stroke.
+ */
+function drawRepeatBuyerBadge(
+  page: PDFPage,
+  fontBold: PDFFont,
+  cx: number,
+  cy: number,
+  outerR: number,
+  orderCount: number,
+  title: string
+) {
+  const ink = rgb(0, 0, 0);
+  const outerStroke = 2;
+  const innerStroke = 0.9;
+  const outer = outerR - outerStroke / 2;
+  const inner = outerR - 10.5;
+  page.drawCircle({ x: cx, y: cy, size: outer, borderColor: ink, borderWidth: outerStroke });
+  page.drawCircle({ x: cx, y: cy, size: inner, borderColor: ink, borderWidth: innerStroke });
+
+  // Band between the rings: text + stars sit in the middle of it, baseline
+  // inset so cap-height stays inside the outer stroke.
+  const bandOuter = outer - outerStroke / 2;
+  const bandInner = inner + innerStroke / 2;
+  const bandMid = (bandOuter + bandInner) / 2;
+  const titleSize = 7.5;
+  const cap = 0.72;
+  const rBaseline = bandMid - (titleSize * cap) / 2;
+  const { start, end } = drawTextOnArc(page, fontBold, title, cx, cy, rBaseline, titleSize, 0.35);
+
+  const starR = 2.5;
+  const rStar = bandMid;
+  const margin = 14 * (Math.PI / 180);
+  const a0 = wrapAngle(end - margin);
+  const a1 = wrapAngle(start + margin);
+  const sweep = wrapAngle(a0 - a1);
+  const starCount = 8;
+  for (let i = 0; i < starCount; i++) {
+    const a = wrapAngle(a0 - ((i + 0.5) / starCount) * sweep);
+    drawStar(
+      page,
+      cx + rStar * Math.cos(a),
+      cy + rStar * Math.sin(a),
+      starR,
+      ((a - Math.PI / 2) * 180) / Math.PI
+    );
+  }
+
+  const n = String(orderCount);
+  const innerUsable = (inner - innerStroke / 2) * 2 * 0.78;
+  const nWidthAt10 = fontBold.widthOfTextAtSize(n, 10);
+  const nPreferred = n.length <= 1 ? 20 : n.length === 2 ? 17 : 15;
+  const nSize = Math.max(10, Math.min(nPreferred, (10 * innerUsable) / Math.max(nWidthAt10, 0.01)));
+  const orders = 'ORDERS';
+  const ordersWidthAt10 = fontBold.widthOfTextAtSize(orders, 10);
+  const ordersSize = Math.max(6.5, Math.min(7, (10 * innerUsable) / Math.max(ordersWidthAt10, 0.01)));
+  const gap = 2.4;
+  const blockH = nSize * cap + gap + ordersSize * cap;
+  // Shift the block a little above geometric center so it doesn't sit on the
+  // inner ring, and so the empty upper half of the disc doesn't unbalance it.
+  const lift = 2.2;
+  const nBaseline = cy + lift + blockH / 2 - nSize * cap;
+  const ordersBaseline = nBaseline - gap - ordersSize * cap;
+  page.drawText(n, {
+    x: cx - fontBold.widthOfTextAtSize(n, nSize) / 2,
+    y: nBaseline,
+    size: nSize,
+    font: fontBold,
+    color: ink,
+  });
+  page.drawText(orders, {
+    x: cx - fontBold.widthOfTextAtSize(orders, ordersSize) / 2,
+    y: ordersBaseline,
+    size: ordersSize,
+    font: fontBold,
+    color: ink,
+  });
+}
+
+/** Thank-you banner just under the header rule: italic line between diamond flourishes, plus a 5-star row at 5+ orders. */
+function drawThankYouBanner(
+  page: PDFPage,
+  fontItalic: PDFFont,
+  left: number,
+  right: number,
+  ruleY: number,
+  orderCount: number
+): number {
+  const ink = rgb(0, 0, 0);
+  const thanks = 'Thank you for being a repeat buyer!';
+  const size = 9.5;
+  const textW = fontItalic.widthOfTextAtSize(thanks, size);
+  const cx = (left + right) / 2;
+  let cursor = ruleY;
+
+  if (orderCount >= 5) {
+    cursor -= 10;
+    const count = 5;
+    const r = 3.7;
+    const spacing = 12;
+    const start = cx - ((count - 1) * spacing) / 2;
+    for (let i = 0; i < count; i++) drawStar(page, start + i * spacing, cursor + 2.4, r);
+    cursor -= 3;
+  }
+
+  const baseline = cursor - 12;
+  page.drawText(thanks, {
+    x: cx - textW / 2,
+    y: baseline,
+    size,
+    font: fontItalic,
+    color: ink,
+  });
+  const lineY = baseline + size * 0.32;
+  drawFlourish(page, left, cx - textW / 2 - 5, lineY);
+  drawFlourish(page, cx + textW / 2 + 5, right, lineY);
+  return baseline - 14;
 }
 
 function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
@@ -186,10 +407,30 @@ async function drawSlip(
     });
   }
 
+  // Repeat-buyer seal in the empty top-left of the header (adds no header
+  // height). Pure black vector shapes so it stays clear on a B&W Canon print.
+  const repeatCount = order.repeatBuyerOrders ?? 0;
+  const isRepeat = repeatCount >= 2;
   y = Math.min(storeNameY, headerTop - qrSize - 12) - 12;
+  if (isRepeat) {
+    const label = repeatBuyerLabel(repeatCount);
+    const nameLeft = centerX(fontBold, order.storeName, storeNameSize, centerLineX);
+    const logoLeft = logoImage ? centerLineX - logoSize / 2 : Infinity;
+    const maxD = Math.min(Math.min(nameLeft, logoLeft) - 6 - M, headerTop - y - 3);
+    const diameter = Math.max(52, Math.min(60, maxD));
+    const outerR = diameter / 2;
+    drawRepeatBuyerBadge(page, fontBold, M + outerR, headerTop - outerR, outerR, repeatCount, label.badge);
+  }
 
   page.drawLine({ start: { x: M, y }, end: { x: pageW - M, y }, thickness: 1.25, color: accent });
-  y -= 18;
+  if (isRepeat) {
+    // Thank-you banner under the header rule. 5+ orders add a short star row
+    // (~+9pt); 2–4 orders add about the same height as the previous thank-you.
+    const fontItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanBoldItalic);
+    y = drawThankYouBanner(page, fontItalic, M, pageW - M, y, repeatCount);
+  } else {
+    y -= 18;
+  }
 
   // ---- Order meta (left) + Ship To box (right) ------------------------------
   const rightColW = 148;

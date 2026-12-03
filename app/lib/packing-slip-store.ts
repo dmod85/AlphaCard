@@ -1,6 +1,7 @@
 import 'server-only';
 import { supabaseAdmin } from '@/app/lib/supabase-admin';
 import { generatePackingSlipPdf, PackingSlipOrder } from '@/app/lib/packing-slip';
+import { fetchRepeatBuyerInfo, type RepeatBuyerClient } from '@/app/lib/repeat-buyer';
 
 /** Fields from ebay_sales that the packing slip needs. */
 export interface SlipSaleRow {
@@ -140,6 +141,9 @@ export async function regenerateAndStoreSlip(
   const updateRows = resolveUpdateRows(updateRowsOption, alreadyPrinted);
 
   const order = buildSlipOrder(rows);
+  // One filtered lookup per generation; failures just skip the badge.
+  const repeat = await fetchRepeatBuyerInfo(supabaseAdmin as unknown as RepeatBuyerClient, rows[0]);
+  if (repeat && repeat.orderCount >= 2) order.repeatBuyerOrders = repeat.orderCount;
   const pdfBytes = await generatePackingSlipPdf(order);
   const path = `${orderNumber}.pdf`;
 
