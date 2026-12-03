@@ -365,18 +365,22 @@ export async function generatePackingSlipPdf(
     // run right to the paper edge, so the right column and header got clipped.
     // Shrink it slightly and inset it SLIP_SAFE_INSET from the top and both sides.
     const s = (FINAL_W - 2 * SLIP_SAFE_INSET) / SLIP_H;
-    // Rotated 90 degrees clockwise. The physical sheet is a 5in-wide card fed
-    // sideways, so it only covers the first PAPER_SHORT points of the page's
-    // x axis (from the left edge). With -90 the slip's top lands at
-    // x + SLIP_H * s, so anchor it so the slip's top sits SLIP_SAFE_INSET inside
-    // that strip; the slip's blank bottom runs off the left of the page.
-    const PAPER_SHORT = SLIP_W; // 5in
+    // Rotated 90 degrees counterclockwise: turned 180 degrees from the old -90
+    // placement, about the center of the card region. The physical sheet is a
+    // 5in-wide card fed sideways, so only the first PAPER_SHORT points of the
+    // page's x axis land on it. The old placement put the slip's top edge at
+    // x = PAPER_SHORT - SLIP_SAFE_INSET and ran the slip toward x = 0 (the blank
+    // bottom ran off the left of the page). Now the top edge sits at
+    // x = SLIP_SAFE_INSET and the slip runs toward larger x (blank bottom runs
+    // off the right of the card). The y band is unchanged:
+    // FINAL_H - SLIP_SAFE_INSET - SLIP_W * s up to FINAL_H - SLIP_SAFE_INSET.
+    // With +90, slip (sx, sy) maps to page (x - sy*s, y + sx*s).
     page.drawPage(embeddedSlip, {
-      x: PAPER_SHORT - SLIP_SAFE_INSET - SLIP_H * s,
-      y: FINAL_H - SLIP_SAFE_INSET, // top band of the page
+      x: SLIP_SAFE_INSET + SLIP_H * s,
+      y: FINAL_H - SLIP_SAFE_INSET - SLIP_W * s,
       xScale: s,
       yScale: s,
-      rotate: degrees(-90),
+      rotate: degrees(90),
     });
   };
 
