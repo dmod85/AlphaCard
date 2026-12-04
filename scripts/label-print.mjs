@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { printAlerts } from './print-alerts.mjs';
 import { extractLabelKeys, pickBestLabelMatch, LABEL_SALES_SCAN_LIMIT } from './label-match.mjs';
+import { decideLabelRetry, isRetryableLabelError, recordLabelFailure, LABEL_RETRY_MAX_ATTEMPTS } from './label-retry.mjs';
 
 // Prints a carrier shipping label onto the Bluetooth thermal printer
 // (Y41BT / KNAON, 100mm x 150mm). Packing slips stay on the Canon.
@@ -313,6 +314,8 @@ export async function printShippingLabel({ file, tracking, orderNumber, dry = fa
 // second pass used to send the same PDF again before the first pass recorded it.
 let scanBusy = false;
 const labelWaiting = new Map();
+/** In-memory BT retry state. A process restart drops this and the next scan re-attempts. */
+const labelRetries = new Map();
 
 export function decideLabelScan({ recordedMtime, size, mtime, pending, hash, printedHashes }) {
     if (size === 0) return { type: 'ignore' }; // Ignore 0-byte files (still downloading or corrupt)
@@ -370,6 +373,22 @@ export async function scanNewLabels() {
             const pending = labelWaiting.get(filePath);
             const stable = pending && pending.size === size && pending.mtime === mtime;
             const hash = stable ? fileHash(filePath) : null;
+            let retry = labelRetries.get(filePath);
+            if (retry && (retry.mtime !== mtime || retry.size !== size)) {
+                // File was replaced; start a fresh attempt.
+                labelRetries.delete(filePath);
+                retry = undefined;
+            }
+            const retryDecision = decideLabelRetry(retry, Date.now());
+            if (retryDecision.type === 'wait') {
+                continue; // backoff: leave the file un-marked so the 5s loop does not reprint yet
+            }
+            if (retryDecision.type === 'exhausted') {
+                await printAlerts.fail('label', path.basename(filePath), retry.lastError, { detail: 'new label file' });
+                state[filePath] = mtime;
+                labelRetries.delete(filePath);
+                continue;
+            }
             const decision = decideLabelScan({
                 recordedMtime: typeof state[filePath] === 'number' ? state[filePath] : undefined,
                 size,
@@ -387,11 +406,13 @@ export async function scanNewLabels() {
             if (decision.type === 'ignore') continue;
             if (decision.type === 'seen') {
                 printAlerts.done('label', path.basename(filePath));
+                labelRetries.delete(filePath);
                 continue;
             }
             if (decision.type === 'duplicate') {
                 state[filePath] = mtime;
                 printAlerts.done('label', path.basename(filePath)); // same PDF already printed
+                labelRetries.delete(filePath);
                 continue;
             }
             let result;
@@ -399,13 +420,32 @@ export async function scanNewLabels() {
                 result = await printShippingLabel({ file: filePath, force: false });
             } catch (err) {
                 console.error(`[label] failed to print ${path.basename(filePath)}:`, err.message || err);
-                await printAlerts.fail('label', path.basename(filePath), err, { detail: 'new label file' });
-                state[filePath] = mtime; // Mark as seen so it doesn't loop forever
+                if (isRetryableLabelError(err)) {
+                    const next = recordLabelFailure(retry, Date.now(), err, { mtime, size });
+                    const after = decideLabelRetry(next, Date.now());
+                    if (after.type === 'exhausted') {
+                        console.error(`[label] giving up on ${path.basename(filePath)} after ${next.attempts} attempt(s)`);
+                        labelRetries.delete(filePath);
+                        await printAlerts.fail('label', path.basename(filePath), err, { detail: 'new label file' });
+                        state[filePath] = mtime;
+                    } else {
+                        labelRetries.set(filePath, next);
+                        const waitSec = Math.round((after.delayMs || 0) / 1000);
+                        console.error(`[label] will retry ${path.basename(filePath)} in ${waitSec}s (attempt ${next.attempts}/${LABEL_RETRY_MAX_ATTEMPTS})`);
+                        printAlerts.expect('label', path.basename(filePath), { detail: 'new label file' });
+                        printAlerts.note('label', path.basename(filePath), err);
+                    }
+                } else {
+                    labelRetries.delete(filePath);
+                    await printAlerts.fail('label', path.basename(filePath), err, { detail: 'new label file' });
+                    state[filePath] = mtime; // Hard failure: mark seen so it does not loop
+                }
                 continue;
             }
             
             if (result.printed) {
                 printedFiles.push(filePath);
+                labelRetries.delete(filePath);
                 printAlerts.done('label', path.basename(filePath));
                 let doneMtime = mtime;
                 try { doneMtime = fs.statSync(filePath).mtimeMs; } catch { /* keep the mtime we printed */ }
@@ -439,7 +479,14 @@ export async function scanNewLabels() {
         for (const waitingPath of labelWaiting.keys()) {
             if (!present.has(path.basename(waitingPath))) {
                 labelWaiting.delete(waitingPath);
+                labelRetries.delete(waitingPath);
                 printAlerts.done('label', path.basename(waitingPath));
+            }
+        }
+        for (const retryPath of [...labelRetries.keys()]) {
+            if (!present.has(path.basename(retryPath))) {
+                labelRetries.delete(retryPath);
+                printAlerts.done('label', path.basename(retryPath));
             }
         }
         writeState(state);
