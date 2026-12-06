@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getValidToken, isOAuthToken, getEbayApiHeaders, getEbayApiUrl, clearTokenCache } from '@/app/lib/ebay-auth';
 import { supabaseAdmin } from '@/app/lib/supabase-admin';
-import { canonicalizeTitleAcronyms } from '@/app/lib/listing-title';
+import { buildTitleFromSpecifics } from '@/app/lib/title-from-specifics';
 
 // eBay Trading API error codes that indicate an invalid/expired token
 const EBAY_AUTH_ERROR_CODES = ['21917053', '21916984', '21917055'];
@@ -297,73 +297,19 @@ function extractBrandFromTitle(title: string): string | undefined {
   return undefined;
 }
 
-// Builds the listing title strictly from eBay item specifics:
-//   [Set] - [Player/Athlete] [Card Number] - [Parallel/Variety] [Team]
-// The Set field is used as-is for Year/Brand/Set (eBay's Set value already
-// carries all three, e.g. "2024 Topps Chrome"). Parallel/Variety is omitted
-// when it's just "Base". Team is only appended if it fits under MAX_LENGTH.
+// Builds the listing title strictly from eBay item specifics — see
+// buildTitleFromSpecifics() in app/lib/title-from-specifics.ts (shared with the
+// Listing Details page).
 function buildSeoTitle(specifics: ItemSpecifics): string {
-  const MAX_LENGTH = 80;
-
-  const na = (v: string) => v.trim().toLowerCase() === 'n/a' ? '' : v.trim();
-  const notBase = (v: string) => v.replace(/[\[\]]/g, '').trim().toLowerCase() === 'base' ? '' : v;
-
-  const set = na(specifics.set || '');
-  const player = na(specifics.player || '');
-
-  const cardNumberRaw = na(specifics.cardNumber || '');
-  const cardNumber = cardNumberRaw
-    ? (cardNumberRaw.startsWith('#') ? cardNumberRaw.toUpperCase() : `#${cardNumberRaw.toUpperCase()}`)
-    : '';
-
-  const parallel = notBase(na(specifics.parallel || ''));
-  const insert = notBase(na(specifics.insert || ''));
-
-  const team = na(specifics.team || '');
-  const printRunRaw = na(specifics.printRun || '');
-  const printRun = printRunRaw ? `/${printRunRaw}` : '';
-
-  const parts: string[] = [];
-  if (set) parts.push(set);
-
-  if (player) {
-    if (set) parts.push('-');
-    parts.push(player);
-  }
-
-  if (cardNumber) parts.push(cardNumber);
-
-  if (parallel || insert) {
-    if (set || player) parts.push('-');
-    if (parallel) parts.push(parallel);
-    if (insert) parts.push(insert);
-  }
-
-  let title = parts.join(' ').replace(/\s{2,}/g, ' ').trim();
-
-  // Print run takes priority over team: only add each if there's room within the title limit
-  if (printRun) {
-    const withPrintRun = `${title} ${printRun}`.replace(/\s{2,}/g, ' ').trim();
-    if (withPrintRun.length <= MAX_LENGTH) {
-      title = withPrintRun;
-    }
-  }
-
-  if (team) {
-    const withTeam = `${title} ${team}`.replace(/\s{2,}/g, ' ').trim();
-    if (withTeam.length <= MAX_LENGTH) {
-      title = withTeam;
-    }
-  }
-
-  // Truncate to eBay's 80-character hard limit without splitting words
-  if (title.length > MAX_LENGTH) {
-    const cut = title.lastIndexOf(' ', MAX_LENGTH);
-    title = title.substring(0, cut > MAX_LENGTH - 15 ? cut : MAX_LENGTH).trim();
-  }
-
-  // eBay's Set catalog uses "Fifa"; titles always keep FIFA (all caps)
-  return canonicalizeTitleAcronyms(title);
+  return buildTitleFromSpecifics({
+    set: specifics.set || '',
+    player: specifics.player || '',
+    cardNumber: specifics.cardNumber || '',
+    parallel: specifics.parallel || '',
+    insert: specifics.insert || '',
+    team: specifics.team || '',
+    printRun: specifics.printRun || '',
+  });
 }
 
 function buildDescription(title: string): string {
