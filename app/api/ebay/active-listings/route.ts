@@ -199,6 +199,7 @@ interface ItemSpecifics {
   cardNumber?: string;
   parallel?: string;
   insert?: string;
+  insertSet?: string;
   sport?: string;
   player?: string;
   team?: string;
@@ -219,6 +220,7 @@ function parseItemSpecifics(xml: string): ItemSpecifics {
     else if (name === 'card number') result.cardNumber = value;
     else if (name === 'parallel/variety') result.parallel = value;
     else if (name === 'insert') result.insert = value;
+    else if (name === 'insert set') result.insertSet = value;
     else if (name === 'sport') result.sport = value;
     else if (name === 'manufacturer' || name === 'brand') result.brand = value;
     else if (name === 'player/athlete' || name === 'player') result.player = value;
@@ -307,6 +309,7 @@ function buildSeoTitle(specifics: ItemSpecifics): string {
     cardNumber: specifics.cardNumber || '',
     parallel: specifics.parallel || '',
     insert: specifics.insert || '',
+    insertSet: specifics.insertSet || '',
     team: specifics.team || '',
     printRun: specifics.printRun || '',
   });

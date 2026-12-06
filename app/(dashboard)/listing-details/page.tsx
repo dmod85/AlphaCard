@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { buildTitleFromSpecifics } from '@/app/lib/title-from-specifics';
+import { buildTitleFromSpecifics, resolveInsert } from '@/app/lib/title-from-specifics';
 
 interface NameValuePair {
   name: string;
@@ -785,6 +785,7 @@ export default function ListingDetailsPage() {
         cardNumber: effective('Card Number'),
         parallel: effective('Parallel/Variety'),
         insert: effective('Insert'),
+        insertSet: effective('Insert Set'),
         team: effective('Team'),
         printRun: effective('Print Run'),
       });
@@ -1007,7 +1008,7 @@ export default function ListingDetailsPage() {
 
   const descSyncMismatchIds = useMemo(() => new Set(descriptionMismatches.map((m) => m.itemId)), [descriptionMismatches]);
 
-  // ── Duplicate check: group listings by Set+Player+CardNumber+Parallel+Insert ──
+  // ── Duplicate check: group listings by Set+Player+CardNumber+Parallel+Insert Set (or Insert) ──
   // Only considers listings whose specifics have fully loaded.
   const duplicateGroups = useMemo(() => {
     // Build a fingerprint for each listing
@@ -1022,7 +1023,7 @@ export default function ListingDetailsPage() {
         effective('Player/Athlete').trim().toLowerCase(),
         effective('Card Number').trim().replace(/^#/, '').toLowerCase(),
         effective('Parallel/Variety').trim().toLowerCase(),
-        effective('Insert').trim().toLowerCase(),
+        resolveInsert(effective('Insert Set'), effective('Insert')).toLowerCase(),
       ].join('|');
       // Skip listings with an empty key (all five specifics are blank)
       if (key === '||||') continue;
@@ -1138,7 +1139,7 @@ export default function ListingDetailsPage() {
     }
 
     // Columns whose changes should auto-rebuild the title
-    const TITLE_DRIVING_COLS = new Set(['Set', 'Player/Athlete', 'Card Number', 'Parallel/Variety', 'Insert', 'Team', 'Print Run']);
+    const TITLE_DRIVING_COLS = new Set(['Set', 'Player/Athlete', 'Card Number', 'Parallel/Variety', 'Insert', 'Insert Set', 'Team', 'Print Run']);
 
     setEdits((prev) => {
       const next = {
@@ -1158,6 +1159,7 @@ export default function ListingDetailsPage() {
           cardNumber: effective('Card Number'),
           parallel: effective('Parallel/Variety'),
           insert: effective('Insert'),
+          insertSet: effective('Insert Set'),
           team: effective('Team'),
           printRun: effective('Print Run'),
         });

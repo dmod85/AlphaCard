@@ -9,12 +9,25 @@ import { canonicalizeTitleAcronyms } from '@/app/lib/listing-title';
 // build identical titles.
 export const TITLE_MAX_LENGTH = 80;
 
+// Live eBay listings carry this as the "Insert Set" item specific; older
+// listings here were filled in under "Insert". Use Insert Set when it has a
+// value and fall back to Insert when it's blank or "N/A". If both are filled
+// and differ, Insert Set wins.
+export function resolveInsert(insertSet: string | undefined, insert: string | undefined): string {
+  const filled = (v: string | undefined) => {
+    const s = (v ?? '').trim();
+    return s && s.toLowerCase() !== 'n/a' ? s : '';
+  };
+  return filled(insertSet) || filled(insert);
+}
+
 export function buildTitleFromSpecifics(fields: {
   set: string;
   player: string;
   cardNumber: string;
   parallel: string;
   insert: string;
+  insertSet?: string;
   team: string;
   printRun?: string;
 }): string {
@@ -30,7 +43,7 @@ export function buildTitleFromSpecifics(fields: {
     : '';
 
   const parallel = notBase(na(fields.parallel));
-  const insert = notBase(na(fields.insert));
+  const insert = notBase(na(resolveInsert(fields.insertSet, fields.insert)));
 
   const team = na(fields.team);
   const printRunRaw = na(fields.printRun || '');
