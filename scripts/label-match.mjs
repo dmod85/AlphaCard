@@ -59,6 +59,36 @@ export function pickBestLabelMatch(rows, compact) {
   return hits[0]?.orderNumber ?? null;
 }
 
+/**
+ * Decide which order(s) a label belongs to.
+ * Returns { kind: 'single' | 'none', orders, score }.
+ */
+export function resolveLabelMatch(rows, compact) {
+  const best = pickBestLabelMatch(rows, compact);
+  if (!best) return { kind: 'none', orders: [], score: 0 };
+  let score = 0;
+  for (const row of rows ?? []) {
+    if ((row.order_number ?? row.orderNumber) === best) score = Math.max(score, scoreSaleAgainstLabel(row, compact));
+  }
+  return { kind: 'single', orders: [best], score };
+}
+
+/**
+ * Match a label, refreshing recent eBay sales first when nothing matched.
+ * `match()` returns a resolveLabelMatch result; `refresh()` syncs sales.
+ */
+export async function resolveLabelOrders({ match, refresh, log = console }) {
+  const first = await match();
+  if (first.kind !== 'none') return first;
+  try {
+    await refresh();
+  } catch (err) {
+    log.error('[label] could not refresh eBay sales:', err?.message || err);
+    return { ...first, refreshError: String(err?.message || err) };
+  }
+  return match();
+}
+
 export function wasPrintedWithin(printedAt, now, windowMs = SLIP_DEDUPE_MS) {
   if (printedAt == null || printedAt === '') return false;
   const t = typeof printedAt === 'number' ? printedAt

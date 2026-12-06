@@ -6,7 +6,8 @@ import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { printAlerts } from './print-alerts.mjs';
-import { extractLabelKeys, pickBestLabelMatch, LABEL_SALES_SCAN_LIMIT } from './label-match.mjs';
+import { extractLabelKeys, resolveLabelMatch, resolveLabelOrders, LABEL_SALES_SCAN_LIMIT } from './label-match.mjs';
+import { buildTsplLabelPayload } from './label-tspl.mjs';
 import { decideLabelRetry, isRetryableLabelError, recordLabelFailure, LABEL_RETRY_MAX_ATTEMPTS } from './label-retry.mjs';
 
 // Prints a carrier shipping label onto the Bluetooth thermal printer
@@ -146,17 +147,7 @@ async function printPdf(filePath) {
 
     // --- Build TSPL payload ---
     const pbm = fs.readFileSync(pbmPath);
-    const dimIdx = pbm.indexOf(Buffer.from('800 1200'));
-    const bitmapData = pbm.subarray(dimIdx + 8 + 1);
-
-    // Invert the colors (PBM uses 1=black, but this printer expects 0=black)
-    for (let i = 0; i < bitmapData.length; i++) {
-        bitmapData[i] = ~bitmapData[i];
-    }
-
-    const header = Buffer.from('SIZE 100 mm, 150 mm\r\nGAP 3 mm, 0 mm\r\nCLS\r\nBITMAP 0,0,100,1200,0,');
-    const footer = Buffer.from('\r\nPRINT 1,1\r\n');
-    const tsplData = Buffer.concat([header, bitmapData, footer]);
+    const tsplData = buildTsplLabelPayload(pbm);
     fs.writeFileSync(tsplPath, tsplData);
     try { fs.unlinkSync(pbmPath); } catch {}
 
@@ -543,7 +534,7 @@ async function matchLabelToOrder(filePath) {
         seen.add(id);
         rows.push(row);
     }
-    return pickBestLabelMatch(rows, compact);
+    return resolveLabelMatch(rows, compact);
 }
 
 function syncRecentOrders() {
@@ -570,17 +561,21 @@ function syncRecentOrders() {
     });
 }
 
+/** Which order(s) a printed label belongs to. See resolveLabelOrders. */
+export async function ordersForLabel(filePath) {
+    return resolveLabelOrders({
+        match: () => matchLabelToOrder(filePath),
+        refresh: async () => {
+            const synced = await syncRecentOrders();
+            console.log(`[label] ${synced}`);
+        },
+        log: console,
+    });
+}
+
 export async function orderNumberForLabel(filePath) {
-    const existing = await matchLabelToOrder(filePath);
-    if (existing) return existing;
-    try {
-        const synced = await syncRecentOrders();
-        console.log(`[label] ${synced}`);
-    } catch (err) {
-        console.error('[label] could not refresh eBay sales:', err.message || err);
-        return null;
-    }
-    return matchLabelToOrder(filePath);
+    const result = await ordersForLabel(filePath);
+    return result.kind === 'single' ? result.orders[0] : null;
 }
 
 async function trackingForOrder(orderNumber) {
