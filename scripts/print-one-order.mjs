@@ -11,6 +11,10 @@ import { createClient } from '@supabase/supabase-js';
 //
 //   npm run print-order -- 14-15198-21993
 //   npm run print-order -- 14-15198-21993 print
+//   npm run print-order -- 02-15542-27495 16-15515-39613 print slip
+//
+// Two or more order numbers print ONE combined slip (one package, one label)
+// listing every order and its items, and mark every order printed.
 //
 // With no extra word, this only writes the PDF. Add the word "print"
 // to send that one order to the printer in .env.local.
@@ -83,9 +87,10 @@ async function main() {
     const args = process.argv.slice(2);
     const shouldPrint = args.includes('print');
     const slipOnly = args.includes('slip');
-    const orderNumber = args.find((arg) => arg !== 'print' && arg !== 'slip' && !arg.startsWith('--'));
+    const orderNumbers = [...new Set(args.filter((arg) => arg !== 'print' && arg !== 'slip' && !arg.startsWith('--')))];
+    const orderNumber = orderNumbers[0];
     if (!orderNumber) {
-        console.error('Usage: npm run print-order -- <order-number> [print]');
+        console.error('Usage: npm run print-order -- <order-number> [more order numbers for a combined slip] [print]');
         console.error('Writes the PDF. Add the word print to send that one order to the printer in .env.local.');
         process.exit(1);
     }
@@ -118,21 +123,35 @@ async function main() {
     const supabase = createClient(supabaseUrl, supabaseKey, {
         auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     });
-    const { data: rows, error } = await supabase.from('ebay_sales').select('*').eq('order_number', orderNumber);
+    const combined = orderNumbers.length > 1;
+    const { data: rows, error } = combined
+        ? await supabase.from('ebay_sales').select('*').in('order_number', orderNumbers)
+        : await supabase.from('ebay_sales').select('*').eq('order_number', orderNumber);
     if (error) {
         console.error(error.message);
         process.exit(1);
     }
-    if (!rows || rows.length === 0) {
-        console.error(`No sales found for order ${orderNumber}`);
-        process.exit(1);
+    for (const wanted of orderNumbers) {
+        if (!rows?.some((row) => row.order_number === wanted)) {
+            console.error(`No sales found for order ${wanted}`);
+            process.exit(1);
+        }
     }
 
     const first = rows[0];
     const { generatePackingSlipPdf } = await import('../app/lib/packing-slip.ts');
     const { fetchRepeatBuyerInfo } = await import('../app/lib/repeat-buyer.ts');
+    let pdfBytes;
+    if (combined) {
+        const { buildCombinedSlipOrder, repeatLookupRow } = await import('../app/lib/combined-slip.ts');
+        const slip = buildCombinedSlipOrder(rows, { storeName: process.env.STORE_NAME, storeUrl: process.env.STORE_URL });
+        // The newest order's lookup counts the other orders in this shipment as prior orders.
+        const repeat = await fetchRepeatBuyerInfo(supabase, repeatLookupRow(rows));
+        slip.repeatBuyerOrders = repeat && repeat.orderCount >= 2 ? repeat.orderCount : null;
+        pdfBytes = await generatePackingSlipPdf(slip);
+    } else {
     const repeat = await fetchRepeatBuyerInfo(supabase, first);
-    const pdfBytes = await generatePackingSlipPdf({
+    pdfBytes = await generatePackingSlipPdf({
         repeatBuyerOrders: repeat && repeat.orderCount >= 2 ? repeat.orderCount : null,
         orderNumber: first.order_number,
         salesRecordNumber: first.sales_record_number,
@@ -163,12 +182,14 @@ async function main() {
         storeName: process.env.STORE_NAME?.trim() || 'Packing Slip',
         storeUrl: process.env.STORE_URL?.trim() || null,
     });
+    }
 
-    const safeName = orderNumber.replace(/[^a-z0-9-]/gi, '_');
+    const label = orderNumbers.join(' + ');
+    const safeName = orderNumbers.join('_').replace(/[^a-z0-9_-]/gi, '_');
     const pdfPath = path.join(os.tmpdir(), `packing-slip-${safeName}-${process.pid}.pdf`);
     fs.writeFileSync(pdfPath, Buffer.from(pdfBytes));
     console.log(
-        `Order ${orderNumber}: ${rows.length} item(s), ship-to ${first.ship_to_name ? 'present' : 'missing'}, ${pdfBytes.length} bytes`
+        `${combined ? 'Combined orders' : 'Order'} ${label}: ${rows.length} item(s), ship-to ${first.ship_to_name ? 'present' : 'missing'}, ${pdfBytes.length} bytes`
     );
 
     if (!shouldPrint) {
@@ -176,29 +197,34 @@ async function main() {
         return;
     }
 
-    console.log(`Printing order ${orderNumber} on "${printerName}"...`);
+    console.log(`Printing order ${label} on "${printerName}"...`);
     await printPdf(sumatraPath, printerName, pdfPath);
 
-    const storagePath = `${orderNumber}.pdf`;
-    const { error: uploadErr } = await supabase.storage
-        .from('packing-slips')
-        .upload(storagePath, fs.readFileSync(pdfPath), { contentType: 'application/pdf', upsert: true });
-    if (uploadErr) {
-        console.error(`Printed, but saving the slip failed: ${uploadErr.message}`);
-    } else {
+    // Each order keeps its own stored copy, so a later reprint of any of them
+    // shows the same (combined) slip. Every order is marked printed.
+    const printedAt = new Date().toISOString();
+    for (const each of orderNumbers) {
+        const storagePath = `${each}.pdf`;
+        const { error: uploadErr } = await supabase.storage
+            .from('packing-slips')
+            .upload(storagePath, fs.readFileSync(pdfPath), { contentType: 'application/pdf', upsert: true });
+        if (uploadErr) {
+            console.error(`Printed, but saving the slip for ${each} failed: ${uploadErr.message}`);
+            continue;
+        }
         const { data: publicUrlData } = supabase.storage.from('packing-slips').getPublicUrl(storagePath);
         await supabase
             .from('ebay_sales')
             .update({
                 packing_slip_url: publicUrlData.publicUrl,
-                packing_slip_generated_at: new Date().toISOString(),
-                printed_at: new Date().toISOString(),
+                packing_slip_generated_at: printedAt,
+                printed_at: printedAt,
             })
-            .eq('order_number', orderNumber);
+            .eq('order_number', each);
     }
 
     fs.unlinkSync(pdfPath);
-    console.log(`Printed packing slip for ${orderNumber} on "${printerName}"`);
+    console.log(`Printed packing slip for ${label} on "${printerName}"`);
 
     if (!slipOnly) {
         const { printShippingLabel } = await import('./label-print.mjs');

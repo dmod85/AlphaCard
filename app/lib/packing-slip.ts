@@ -34,10 +34,14 @@ export interface PackingSlipItem {
   quantity: number;
   soldFor: number;
   pictureUrl: string | null;
+  /** Set on combined slips so items print under their own order number. */
+  orderNumber?: string;
 }
 
 export interface PackingSlipOrder {
   orderNumber: string;
+  /** Combined shipment: every order on this slip (2+). Unset for a normal slip. */
+  orderNumbers?: string[];
   salesRecordNumber: string | null;
   saleDate: string | null;
   buyer?: string | null;
@@ -441,14 +445,24 @@ async function drawSlip(
     ? new Date(order.saleDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
     : null;
 
+  const combinedOrders = order.orderNumbers && order.orderNumbers.length > 1 ? order.orderNumbers : null;
   const metaRows: [string, string | null][] = [
-    ['ORDER #', order.orderNumber],
+    ['ORDER #', combinedOrders ? null : order.orderNumber],
     ['DATE SOLD', dateStr],
     ['BUYER', order.buyer ?? null],
     ['SALES RECORD #', order.salesRecordNumber],
   ];
 
   let leftY = metaTop;
+  if (combinedOrders) {
+    // Combined shipment: every order number, one per line.
+    page.drawText(`ORDERS (${combinedOrders.length}) - COMBINED SHIPMENT`, { x: M, y: leftY, size: 7, font, color: gray });
+    for (const orderNumber of combinedOrders) {
+      leftY -= 11;
+      page.drawText(orderNumber, { x: M, y: leftY, size: 9, font: fontBold, color: black });
+    }
+    leftY -= 13;
+  }
   for (const [label, value] of metaRows) {
     if (!value) continue;
     page.drawText(label, { x: M, y: leftY, size: 7, font, color: gray });
@@ -509,7 +523,13 @@ async function drawSlip(
   page.drawLine({ start: { x: M, y }, end: { x: pageW - M, y }, thickness: 0.75, color: lightGray });
   y -= 12;
 
+  let currentOrder: string | undefined;
   for (const item of order.items) {
+    if (combinedOrders && item.orderNumber && item.orderNumber !== currentOrder) {
+      currentOrder = item.orderNumber;
+      page.drawText(`Order ${currentOrder}`, { x: M, y: y - 8, size: 8, font: fontBold, color: accent });
+      y -= 14;
+    }
     const rowTop = y;
     const img = await embedItemImage(pdfDoc, item.pictureUrl);
     if (img) {

@@ -96,8 +96,11 @@ async function printPdf(filePath) {
 
     // --- Pass 1: detect actual content bounding box ---
     // gs -sDEVICE=bbox writes "%%BoundingBox: x1 y1 x2 y2" to stderr
+    // Only page 1 is a label. A second page used to be appended to the bitmap
+    // (see label-tspl.mjs), so the printer got garbage and printed nothing.
+    const firstPageOnly = ['-dFirstPage=1', '-dLastPage=1'];
     const bboxResult = await run('gs', [
-        '-q', '-dBATCH', '-dNOPAUSE', '-dSAFER', '-sDEVICE=bbox', filePath
+        '-q', '-dBATCH', '-dNOPAUSE', '-dSAFER', ...firstPageOnly, '-sDEVICE=bbox', filePath
     ]);
     const bboxMatch = (bboxResult.stderr || '').match(/%%BoundingBox:\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)/);
 
@@ -119,7 +122,7 @@ async function printPdf(filePath) {
         const psSetup = `<</Install { ${scale} ${scale} scale ${offsetX - x1} ${offsetY - y1} translate }>> setpagedevice`;
         console.log(`[label] bbox ${bboxW.toFixed(0)}x${bboxH.toFixed(0)}pt -> scale ${scale.toFixed(3)}`);
         gsRenderArgs = [
-            '-q', '-dQUIET', '-dSAFER', '-dBATCH', '-dNOPAUSE',
+            '-q', '-dQUIET', '-dSAFER', '-dBATCH', '-dNOPAUSE', ...firstPageOnly,
             '-sDEVICE=pbmraw', '-r203', '-g800x1200', '-dFIXEDMEDIA',
             `-sOutputFile=${pbmPath}`,
             '-c', psSetup,
@@ -128,7 +131,7 @@ async function printPdf(filePath) {
     } else {
         console.log('[label] no bbox detected, using dPDFFitPage fallback');
         gsRenderArgs = [
-            '-q', '-dQUIET', '-dSAFER', '-dBATCH', '-dNOPAUSE',
+            '-q', '-dQUIET', '-dSAFER', '-dBATCH', '-dNOPAUSE', ...firstPageOnly,
             '-sDEVICE=pbmraw', '-r203', '-g800x1200', '-dPDFFitPage',
             `-sOutputFile=${pbmPath}`,
             '-c', '<</Install {1.0 1.0 scale}>> setpagedevice',
@@ -146,10 +149,16 @@ async function printPdf(filePath) {
     });
 
     // --- Build TSPL payload ---
+    // Throws (hard failure -> Discord alert) if the render is not exactly one
+    // 800x1200 page, instead of sending a bad payload that "succeeds".
     const pbm = fs.readFileSync(pbmPath);
-    const tsplData = buildTsplLabelPayload(pbm);
+    let tsplData;
+    try {
+        tsplData = buildTsplLabelPayload(pbm);
+    } finally {
+        try { fs.unlinkSync(pbmPath); } catch {}
+    }
     fs.writeFileSync(tsplPath, tsplData);
-    try { fs.unlinkSync(pbmPath); } catch {}
 
     // --- Send to printer ---
     if (btMac) {
@@ -443,20 +452,8 @@ export async function scanNewLabels() {
                 state[filePath] = doneMtime;
                 if (hash) printedHashes[hash] = Date.now();
                 console.log(`[label] printed ${path.basename(filePath)} on "${result.printer}"`);
-
-                try {
-                    const orderNum = await orderNumberForLabel(filePath);
-                    if (orderNum) {
-                        const savedDir = path.join(repoRoot, 'labels', 'saved');
-                        fs.mkdirSync(savedDir, { recursive: true });
-                        fs.copyFileSync(filePath, path.join(savedDir, `${orderNum}.pdf`));
-                        console.log(`[label] saved label for order ${orderNum}`);
-                        printAlerts.done('label', orderNum);
-                    }
-                } catch (e) {
-                    // The label itself printed; only the reprint copy / order match failed. Log only.
-                    console.error(`[label] failed to save label for reprinting:`, e.message || e);
-                }
+                // The agent matches the label to its order(s) once, then saves
+                // the reprint copy (saveLabelCopy) and prints the slip.
             } else if (result.reason && /not a carrier/.test(result.reason)) {
                 state[filePath] = mtime;
                 printAlerts.done('label', path.basename(filePath)); // not a shipping label, nothing to print
@@ -518,7 +515,7 @@ async function matchLabelToOrder(filePath) {
     // resolve to its order so the agent can reprint the packing slip.
     const compact = `${path.basename(filePath)}\n${await pdfText(filePath)}`.replace(/\s+/g, '').toUpperCase();
     const client = salesClient();
-    const select = 'order_number, tracking_number, printed_at, sale_date, ship_to_name, buyer';
+    const select = 'order_number, tracking_number, printed_at, sale_date, ship_to_name, ship_to_street1, ship_to_zip, buyer';
     const { data, error } = await client
         .from('ebay_sales')
         .select(select)
@@ -573,9 +570,20 @@ export async function ordersForLabel(filePath) {
     });
 }
 
-export async function orderNumberForLabel(filePath) {
-    const result = await ordersForLabel(filePath);
-    return result.kind === 'single' ? result.orders[0] : null;
+/** Keep a copy of a printed label under each order number, for Sales-page label reprints. */
+export function saveLabelCopy(filePath, orderNumbers) {
+    const savedDir = path.join(repoRoot, 'labels', 'saved');
+    for (const orderNumber of orderNumbers) {
+        try {
+            fs.mkdirSync(savedDir, { recursive: true });
+            fs.copyFileSync(filePath, path.join(savedDir, `${orderNumber}.pdf`));
+            console.log(`[label] saved label for order ${orderNumber}`);
+            printAlerts.done('label', orderNumber);
+        } catch (err) {
+            // The label itself printed; only the reprint copy failed. Log only.
+            console.error(`[label] failed to save label for reprinting:`, err.message || err);
+        }
+    }
 }
 
 async function trackingForOrder(orderNumber) {

@@ -125,7 +125,8 @@ export function describeAge(ms) {
 function subject(item) {
   const label = TYPE_LABEL[item.type] || item.type;
   if (item.type === 'realtime') return label;
-  const what = item.type === 'label' && item.id.includes('.') ? `file ${item.id}` : `order ${item.id}`;
+  // Label files, and slips for a label that matched no single order, are keyed by file name.
+  const what = (item.type === 'label' || item.type === 'slip') && item.id.includes('.') ? `file ${item.id}` : `order ${item.id}`;
   return `${label} for ${what}${item.detail ? ` (${item.detail})` : ''}`;
 }
 
