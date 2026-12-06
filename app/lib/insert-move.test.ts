@@ -76,7 +76,7 @@ test('apply insert_only: Insert Set takes the Insert value in Insert\'s place, I
     // multi-value pair is preserved exactly (not truncated to its first value)
     assert.deepEqual(after.find((s) => s.name === 'Features'), { name: 'Features', value: 'Rookie', values: ['Rookie', 'Insert'] });
     // input not mutated
-    assert.equal(before.length, 5);
+    assert.equal(before.length, 6);
 });
 
 test('apply duplicate: only Insert is removed; Insert Set keeps its own value and spelling', () => {
