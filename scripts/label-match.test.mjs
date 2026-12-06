@@ -52,12 +52,13 @@ test('a previously printed order is chosen over a weaker name-only hit', () => {
   assert.equal(pickBestLabelMatch([nameOnly, printedRow], compact), '14-15198-21993');
 });
 
-test('on a tied score, the newer sale wins (multi-item / repeated buyer)', () => {
+test('repeat buyer, name-only: the unprinted new sale wins, never the printed old one', () => {
   const compact = compactLabel('JANERECEIVER', 'JANERECEIVER');
   const older = { ...printedRow, order_number: 'old', tracking_number: null, sale_date: '2026-01-01T00:00:00Z' };
-  const newer = { ...printedRow, order_number: 'new', tracking_number: null, sale_date: '2026-06-01T00:00:00Z' };
+  const newer = { ...printedRow, order_number: 'new', tracking_number: null, printed_at: null, sale_date: '2026-06-01T00:00:00Z' };
   assert.equal(scoreSaleAgainstLabel(older, compact), 2);
   assert.equal(pickBestLabelMatch([older, newer], compact), 'new');
+  assert.equal(pickBestLabelMatch([older], compact), null); // printed + name-only: not attributed
 });
 
 test('no rows or no overlap returns null', () => {

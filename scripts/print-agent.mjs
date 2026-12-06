@@ -6,8 +6,8 @@ import path from 'path';
 import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
-import { orderNumberForLabel, scanNewLabels } from './label-print.mjs';
-import { wasPrintedWithin, SLIP_DEDUPE_MS } from './label-match.mjs';
+import { ordersForLabel, saveLabelCopy, scanNewLabels } from './label-print.mjs';
+import { planSlipForLabel, wasPrintedWithin, SLIP_DEDUPE_MS } from './label-match.mjs';
 import { resolveQueuePollMs, resubscribeDelayMs, isChannelFailure } from './print-agent-config.mjs';
 import { printAlerts } from './print-alerts.mjs';
 import { isMissingLabelPdf } from './print-watchdog.mjs';
@@ -286,10 +286,16 @@ async function printSlipFromSite(orderNumber) {
     }
   }
 
+  await printSlipLocally([orderNumber]);
+  printAlerts.done('slip', orderNumber);
+}
+
+/** Generate and print a fresh slip with print-one-order.mjs. 2+ orders = one combined slip. */
+function printSlipLocally(orderNumbers) {
   const script = fileURLToPath(new URL('./print-one-order.mjs', import.meta.url));
   return new Promise((resolve, reject) => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const child = spawn(process.execPath, [script, orderNumber, 'print', 'slip'], {
+    const child = spawn(process.execPath, [script, ...orderNumbers, 'print', 'slip'], {
       cwd: repoRoot,
       env: process.env,
     });
@@ -298,10 +304,7 @@ async function printSlipFromSite(orderNumber) {
     child.stdout.on('data', (chunk) => { err += chunk; });
     child.on('error', reject);
     child.on('exit', (code) => {
-      if (code === 0) {
-        printAlerts.done('slip', orderNumber);
-        resolve();
-      }
+      if (code === 0) resolve();
       else reject(new Error(err.trim() || `print exited ${code}`));
     });
   });
@@ -382,26 +385,60 @@ async function printSlipOnce(orderNumber) {
   }
 }
 
+// Combined shipment: one fresh slip listing every order. Skipped only if every
+// order's slip was already sent in the last SLIP_DEDUPE_MS.
+async function printCombinedSlipOnce(orderNumbers) {
+  if (orderNumbers.some((orderNumber) => printing.has(orderNumber))) return;
+  for (const orderNumber of orderNumbers) printing.add(orderNumber);
+  const id = orderNumbers.join(' + ');
+  try {
+    const recent = await Promise.all(orderNumbers.map((orderNumber) => printedRecently(orderNumber)));
+    if (recent.every(Boolean)) {
+      console.log(`[print-agent] combined packing slip for ${id} already sent`);
+    } else {
+      await printSlipLocally(orderNumbers);
+      console.log(`[print-agent] combined packing slip for ${id} sent with the shipping label`);
+    }
+    printAlerts.done('slip', id);
+  } finally {
+    for (const orderNumber of orderNumbers) printing.delete(orderNumber);
+  }
+}
+
+// Every label that printed ends with its slip printed, or with a Discord alert.
 async function printSlipsForNewLabels() {
   const files = await scanNewLabels();
   for (const filePath of files) {
-    let orderNumber = null;
+    const fileName = path.basename(filePath);
+    let result;
     try {
-      orderNumber = await orderNumberForLabel(filePath);
+      result = await ordersForLabel(filePath);
     } catch (err) {
-      console.error('[label] order lookup:', err.message || err);
+      const reason = `Label ${fileName} printed, but looking up its order failed: ${err.message || err}. Slip not sent.`;
+      console.error(`[label] ${reason}`);
+      await printAlerts.fail('slip', fileName, reason, { detail: 'label printed, slip not sent' });
       continue;
     }
-    if (!orderNumber) {
-      console.log(`[label] ${path.basename(filePath)} printed; no matching sale, packing slip not sent`);
+    if (result.orders?.length) saveLabelCopy(filePath, result.orders);
+    const plan = planSlipForLabel(result, fileName);
+    if (plan.action === 'alert') {
+      console.log(`[label] ${plan.reason}`);
+      await printAlerts.fail('slip', fileName, plan.reason, { detail: 'label printed, slip not sent' });
       continue;
     }
+    const id = plan.orders.join(' + ');
     try {
-      printAlerts.expect('slip', orderNumber, { detail: 'with label' });
-      await printSlipOnce(orderNumber);
+      if (plan.action === 'print-combined') {
+        console.log(`[label] ${fileName} is one combined shipment: ${plan.orders.join(', ')}`);
+        printAlerts.expect('slip', id, { detail: 'combined, with label' });
+        await printCombinedSlipOnce(plan.orders);
+      } else {
+        printAlerts.expect('slip', id, { detail: 'with label' });
+        await printSlipOnce(plan.orders[0]);
+      }
     } catch (err) {
-      console.error(`[print-agent] packing slip for ${orderNumber}: ${err.message || err}`);
-      await printAlerts.fail('slip', orderNumber, err);
+      console.error(`[print-agent] packing slip for ${id}: ${err.message || err}`);
+      await printAlerts.fail('slip', id, err);
     }
   }
 }
