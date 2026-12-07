@@ -132,6 +132,8 @@ export interface Flaw {
     /** Pin position on the card diagram, in percent. */
     x: number;
     y: number;
+    /** Set when the flaw came from AI Process (links it to its box on the photo). */
+    aiId?: string;
 }
 
 // Per-corner / per-edge audit (from the checklist) -------------------------------
