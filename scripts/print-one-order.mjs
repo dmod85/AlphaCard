@@ -4,6 +4,7 @@ import path from 'path';
 import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
+import { resolveStoreBranding } from '../app/lib/slip-store.ts';
 import { describeSlipPdf, formatSlipPdfInfo } from './slip-pdf-info.mjs';
 
 // Print one packing slip for an order already stored in ebay_sales.
@@ -20,7 +21,7 @@ import { describeSlipPdf, formatSlipPdfInfo } from './slip-pdf-info.mjs';
 // With no extra word, this only writes the PDF. Add the word "print"
 // to send that one order to the printer in .env.local.
 // Reads NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_KEY, PRINTER_NAME,
-// SUMATRA_PATH, STORE_NAME, and STORE_URL from .env.local.
+// SUMATRA_PATH, STORE_NAME, and STORE_URL from .env.local. STORE_NAME and STORE_URL are optional; they default to GaleForce Cards and the public eBay store URL.
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -183,8 +184,7 @@ async function main() {
             soldFor: num(row.sold_for) ?? 0,
             pictureUrl: row.picture_url,
         })),
-        storeName: process.env.STORE_NAME?.trim() || 'Packing Slip',
-        storeUrl: process.env.STORE_URL?.trim() || null,
+        ...resolveStoreBranding({ storeName: process.env.STORE_NAME, storeUrl: process.env.STORE_URL }),
     });
     }
 
