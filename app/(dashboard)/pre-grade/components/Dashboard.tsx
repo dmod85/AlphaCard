@@ -3,6 +3,7 @@
 import type { Evaluation, StockId } from '../../../lib/pre-grade';
 import { STOCK_TYPES } from '../../../lib/pre-grade';
 import { capLabel, gradeBg, gradeText } from './shared';
+import type { FlawItem } from '../../../lib/pre-grade-flaw-items';
 
 const BARS: Array<{ g: 10 | 9 | 8 | 7 | 6 | 5; text: string; color: string }> = [
     { g: 10, text: 'PSA 10', color: 'bg-emerald-500' },
@@ -19,8 +20,10 @@ export default function Dashboard({
     stock,
     onCopy,
     onSave,
+    flawItems = [],
 }: {
     evaluation: Evaluation;
+    flawItems?: FlawItem[];
     cardName: string;
     stock: StockId;
     onCopy: () => void;
@@ -137,6 +140,34 @@ export default function Dashboard({
                         </li>
                     ))}
                 </ul>
+                <div className="mt-3 border-t border-gray-800 pt-3" data-testid="flaw-items">
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-400 mb-1">Every flaw counted ({flawItems.length})</h4>
+                    {flawItems.length === 0 ? (
+                        <p className="text-[11px] text-gray-500 italic">No flaws logged.</p>
+                    ) : (
+                        <ul className="divide-y divide-gray-800">
+                            {flawItems.map(it => (
+                                <li key={it.key} className="flex items-start justify-between gap-2 py-1.5">
+                                    <div className="min-w-0">
+                                        <span className="block text-xs text-white">
+                                            {it.label}
+                                            {it.origin === 'ai' && <span className="ml-1.5 rounded bg-violet-500/20 px-1 text-[10px] font-semibold text-violet-300">AI</span>}
+                                        </span>
+                                        <span className="block text-[11px] text-gray-500 leading-snug">
+                                            {it.side === 'card' ? 'Card' : it.side === 'front' ? 'Front' : 'Back'} • {it.zone} • {it.severity}{it.grace ? ' • grace point' : ''}
+                                            {it.ownCeiling !== undefined && (it.ownCeiling !== it.ceiling || !!it.ownGrace !== it.grace) && (
+                                                <> • alone: PSA {it.ownCeiling <= 5 ? '≤5' : it.ownCeiling}{it.ownGrace ? ' (grace)' : ''}</>
+                                            )}
+                                        </span>
+                                    </div>
+                                    <span className={`shrink-0 px-2 py-0.5 rounded text-[11px] font-mono font-bold text-white ${gradeBg(it.ceiling)}`}>
+                                        {it.ceiling <= 5 ? '≤5' : `PSA ${it.ceiling}`}
+                                    </span>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+                </div>
             </div>
 
             <div className="grid grid-cols-2 gap-2">

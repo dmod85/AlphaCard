@@ -60,12 +60,17 @@ import {
 } from '../../lib/pre-grade-ai';
 import type { SavedCardState, SaveStatus } from '../../lib/pre-grade-saved';
 import type { Guides } from '../../lib/centering-detect';
-import CenteringTool, { type CenteringToolHandle, type CenteringValues } from './components/CenteringTool';
+import CenteringTool, { type CenteringToolHandle, type CenteringValues, type MapperPhotos } from './components/CenteringTool';
+import { DEFAULT_PHOTO_OPACITY, outerRectOf } from '../../lib/mapper-photo';
+import { listFlawItems } from '../../lib/pre-grade-flaw-items';
+import type { MapperPhoto } from './components/CardCanvas';
 import SavedCards from './components/SavedCards';
 import BatchQueue from './components/BatchQueue';
 import CardCanvas from './components/CardCanvas';
 import Dashboard from './components/Dashboard';
 import ReferenceModal from './components/ReferenceModal';
+import ExamplesModal, { InfoButton } from './components/ExamplesModal';
+import type { ExampleTopic } from '../../lib/pre-grade-examples';
 import { Chip, Section, capLabel, gradeBg, inputClass, labelClass } from './components/shared';
 
 const DEFAULT_CARD_NAME = '2025 Topps Chrome #100 Refractor';
@@ -155,6 +160,16 @@ export default function PreGradePage() {
     const [batch, setBatch] = useState<BatchEntry[]>([]);
     const [batchLoaded, setBatchLoaded] = useState(false);
     const [showRef, setShowRef] = useState(false);
+    const [examplesTopic, setExamplesTopic] = useState<ExampleTopic | null>(null);
+    const examplesTrigger = useRef<HTMLElement | null>(null);
+    const openExamples = useCallback((topic: ExampleTopic, trigger: HTMLElement) => {
+        examplesTrigger.current = trigger;
+        setExamplesTopic(topic);
+    }, []);
+    const closeExamples = useCallback(() => {
+        setExamplesTopic(null);
+        examplesTrigger.current?.focus();
+    }, []);
     const [toast, setToast] = useState<string | null>(null);
     // AI Process + saved cards (client state; photos are never saved)
     const [details, setDetails] = useState<CardDetailsForm>(EMPTY_DETAILS);
@@ -170,6 +185,12 @@ export default function PreGradePage() {
     const [saving, setSaving] = useState<SaveStatus | null>(null);
     const [saveError, setSaveError] = useState<string | null>(null);
     const [savedRefresh, setSavedRefresh] = useState(0);
+    // Flaw mapper photo background (browser-only; live from the centering tool)
+    const [aiKeys, setAiKeys] = useState<Set<string>>(() => new Set());
+    const [mapperSources, setMapperSources] = useState<MapperPhotos>({ front: null, back: null });
+    const [mapperPhotoOn, setMapperPhotoOn] = useState(true);
+    const [mapperOpacity, setMapperOpacity] = useState(DEFAULT_PHOTO_OPACITY);
+    const onPhotosUpdate = useCallback((p: MapperPhotos) => setMapperSources(p), []);
     const [savedGuides, setSavedGuides] = useState<{ front: Guides | null; back: Guides | null }>({ front: null, back: null });
     const toolRef = useRef<CenteringToolHandle>(null);
     const manualRef = useRef(manual);
@@ -302,7 +323,12 @@ export default function PreGradePage() {
     function applyAiResult(result: AiProcessResult, model: string) {
         const m = manualRef.current;
         setAiFlaws(result.flaws);
-        setInput(prev => applyAiToForm(prev, proposeFromFlaws(result.flaws), m, () => nextFlawId.current++));
+        const proposal = proposeFromFlaws(result.flaws);
+        setAiKeys(new Set([
+            ...Object.keys(proposal.corners).map(k => `corner:${k}`),
+            ...Object.keys(proposal.edges).map(k => `edge:${k}`),
+        ]));
+        setInput(prev => applyAiToForm(prev, proposal, m, () => nextFlawId.current++));
         const merged = mergeDetails(details, detailsToForm(result.details), m);
         setDetails(merged);
         if (!m.has('cardName')) {
@@ -448,10 +474,31 @@ export default function PreGradePage() {
         }
     }
 
+    // Corner/edge keys whose current state came from AI (set by Process, cleared when the user changes it).
+    const flawAiKeys = useMemo(() => {
+        const out = new Set<string>();
+        for (const k of Array.from(aiKeys)) {
+            if (manual.has(k)) continue;
+            const [kind, key] = k.split(':');
+            if (kind === 'corner' && input.corners[key as CornerKey] !== 'sharp') out.add(k);
+            if (kind === 'edge' && input.edges[key as EdgeKey] !== 'pass') out.add(k);
+        }
+        return out;
+    }, [aiKeys, manual, input.corners, input.edges]);
+    const flawItems = useMemo(() => listFlawItems(input, evaluation, { aiKeys: flawAiKeys }), [input, evaluation, flawAiKeys]);
+
+    // Photo background for the flaw mapper: the matching side's centering photo, cropped to its outer guides.
+    const mapperSource = mapperSources[activeSide];
+    const mapperOuter = mapperSource ? outerRectOf(mapperSource.guides) : null;
+    const mapperPhotoAvailable = !!mapperSource && !!mapperOuter;
+    const mapperPhoto: MapperPhoto | null = mapperPhotoOn && mapperSource && mapperOuter
+        ? { url: mapperSource.url, W: mapperSource.W, H: mapperSource.H, outer: mapperOuter }
+        : null;
+
     // ---- output actions ------------------------------------------------------
 
     async function copyReport() {
-        const text = formatPreGradeReport({ cardName, sku, stock: input.stock, evaluation, money });
+        const text = formatPreGradeReport({ cardName, sku, stock: input.stock, evaluation, money, input, aiKeys: flawAiKeys });
         try {
             if (navigator.clipboard?.writeText) {
                 await navigator.clipboard.writeText(text);
@@ -687,7 +734,14 @@ export default function PreGradePage() {
 
                         <Section
                             title="3. Corners, edges & print"
-                            aside={<span className="text-xs text-gray-500">10x loupe</span>}
+                            aside={
+                                <div className="flex items-center gap-1.5">
+                                    <span className="hidden sm:inline text-xs text-gray-500">10x loupe</span>
+                                    <InfoButton topic="corners" onOpen={openExamples} />
+                                    <InfoButton topic="edges" onOpen={openExamples} />
+                                    <InfoButton topic="print" onOpen={openExamples} />
+                                </div>
+                            }
                         >
                             <div>
                                 <p className="text-xs text-gray-500 mb-2">Tap a corner to cycle: sharp → micro-touch → white touch → frayed / ding.</p>
@@ -768,7 +822,12 @@ export default function PreGradePage() {
 
                         <Section
                             title="4. Centering (worst axis)"
-                            aside={<span className={`px-2.5 py-0.5 rounded-full text-xs font-bold text-white ${gradeBg(c.ceiling)}`}>Ceiling: PSA {capLabel(c.ceiling)}</span>}
+                            aside={
+                                <div className="flex items-center gap-1.5">
+                                    <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold text-white ${gradeBg(c.ceiling)}`}>Ceiling: PSA {capLabel(c.ceiling)}</span>
+                                    <InfoButton topic="centering" onOpen={openExamples} />
+                                </div>
+                            }
                         >
                             <CenteringTool
                                 ref={toolRef}
@@ -777,6 +836,7 @@ export default function PreGradePage() {
                                 showFlaws={showAiFlaws}
                                 onDeleteFlaw={deleteAiFlaw}
                                 onPhotosChange={onPhotosChange}
+                                onPhotosUpdate={onPhotosUpdate}
                             />
                             <div className="rounded-xl border border-gray-800 bg-gray-950/40 p-3 space-y-2" data-testid="ai-process">
                                 <div className="flex flex-wrap items-center gap-2">
@@ -900,7 +960,41 @@ export default function PreGradePage() {
                             <p className="text-xs text-gray-500">
                                 Click anywhere on the <strong className="text-gray-300">{activeSide}</strong> to drop a flaw pin, or pick a zone below. Pin colour shows the grade cap.
                             </p>
-                            <CardCanvas side={activeSide} pins={evaluation.evaluatedFlaws} pending={pending} highlightedId={highlightedId} onPlace={placePin} onSelectPin={selectFlaw} />
+                            <CardCanvas
+                                side={activeSide}
+                                pins={evaluation.evaluatedFlaws}
+                                pending={pending}
+                                highlightedId={highlightedId}
+                                onPlace={placePin}
+                                onSelectPin={selectFlaw}
+                                photo={mapperPhoto}
+                                photoOpacity={mapperOpacity}
+                                aiBoxes={aiFlaws}
+                            />
+                            <div className="flex flex-wrap items-center justify-center gap-3 text-[11px] text-gray-400" data-testid="mapper-photo-controls">
+                                {mapperPhotoAvailable ? (
+                                    <>
+                                        <label className="flex items-center gap-1.5 cursor-pointer">
+                                            <input type="checkbox" checked={mapperPhotoOn} onChange={e => setMapperPhotoOn(e.target.checked)} className="h-3.5 w-3.5 accent-green-500" />
+                                            Card photo background
+                                        </label>
+                                        <label className="flex items-center gap-1.5">
+                                            Opacity
+                                            <input
+                                                type="range" min={0.2} max={1} step={0.05}
+                                                value={mapperOpacity}
+                                                disabled={!mapperPhotoOn}
+                                                onChange={e => setMapperOpacity(Number(e.target.value))}
+                                                aria-label="Card photo background opacity"
+                                                className="w-24 accent-green-500 disabled:opacity-40"
+                                            />
+                                            <span className="font-mono w-8">{Math.round(mapperOpacity * 100)}%</span>
+                                        </label>
+                                    </>
+                                ) : (
+                                    <span className="text-gray-500">Add a {activeSide} photo in the centering tool to use it as the background here. Photos are not saved.</span>
+                                )}
+                            </div>
                             <div className="flex flex-wrap justify-center gap-4 text-[10px] text-gray-500">
                                 <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-emerald-600" />9–10</span>
                                 <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-amber-500" />7–8</span>
@@ -909,7 +1003,10 @@ export default function PreGradePage() {
 
                             <div className="rounded-lg bg-gray-800/40 border border-gray-800 p-3 space-y-3">
                                 <div className="flex items-center justify-between">
-                                    <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-300">Log surface / structural flaw</h4>
+                                    <div className="flex items-center gap-1.5">
+                                        <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-300">Log surface / structural flaw</h4>
+                                        <InfoButton topic="surface" onOpen={openExamples} />
+                                    </div>
                                     <span className="text-[11px] text-gray-500">{pending ? `Pin: ${pending.x}%, ${pending.y}%` : 'Click card or select zone'}</span>
                                 </div>
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1011,7 +1108,7 @@ export default function PreGradePage() {
 
                     {/* ---------------- RIGHT: live projection ---------------- */}
                     <aside className="lg:col-span-5 space-y-4 min-w-0 lg:sticky lg:top-4 lg:self-start lg:max-h-[calc(100vh-2rem)] lg:overflow-y-auto lg:pr-1">
-                        <Dashboard evaluation={evaluation} cardName={cardName} stock={input.stock} onCopy={copyReport} onSave={saveToBatch} />
+                        <Dashboard evaluation={evaluation} cardName={cardName} stock={input.stock} onCopy={copyReport} onSave={saveToBatch} flawItems={flawItems} />
 
                         <section className="bg-gray-900 border border-gray-800 rounded-xl overflow-hidden">
                             <button type="button" onClick={() => setEvOpen(o => !o)} aria-expanded={evOpen} className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left hover:bg-gray-800/40 transition">
@@ -1094,6 +1191,14 @@ export default function PreGradePage() {
             </div>
 
             {showRef && <ReferenceModal onClose={() => setShowRef(false)} />}
+            {examplesTopic && (
+                <ExamplesModal
+                    topic={examplesTopic}
+                    onClose={closeExamples}
+                    onTopicChange={setExamplesTopic}
+                    yourPhotos={mapperSources}
+                />
+            )}
 
             {toast && (
                 <div role="status" className="fixed bottom-5 right-5 z-[70] bg-gray-800 text-white text-xs font-medium px-4 py-3 rounded-xl shadow-lg border border-green-500/40 flex items-center gap-2">

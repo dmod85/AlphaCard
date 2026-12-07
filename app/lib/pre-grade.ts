@@ -11,6 +11,8 @@
  * 80/20 (PSA 4 cap) used to produce NaN probabilities; it now lands 100% in the "<=5" bucket.
  */
 
+import { flawItemLine, listFlawItems } from './pre-grade-flaw-items';
+
 // ---------------------------------------------------------------------------
 // Types and reference data
 // ---------------------------------------------------------------------------
@@ -617,6 +619,8 @@ export interface Factor {
 export interface Evaluation {
     overallCeiling: number;
     mostLikely: number;
+    /** The score the probability model is centred on after grace and flaw stacking. */
+    effectiveScore: number;
     probs: GradeBuckets;
     weakestFactor: Factor;
     stackingNote: string;
@@ -773,6 +777,7 @@ export function evaluateCard(input: PreGradeInput): Evaluation {
     return {
         overallCeiling,
         mostLikely,
+        effectiveScore: minScore,
         probs,
         weakestFactor,
         stackingNote,
@@ -961,6 +966,9 @@ export function formatPreGradeReport(args: {
     stock: StockId;
     evaluation: Evaluation;
     money: EvResult;
+    /** When given, the report adds one line per flaw (listFlawItems). */
+    input?: PreGradeInput;
+    aiKeys?: ReadonlySet<string>;
 }): string {
     const { evaluation: ev, money: m } = args;
     const stockObj = STOCK_TYPES.find(s => s.id === args.stock) ?? STOCK_TYPES[0];
@@ -996,6 +1004,12 @@ export function formatPreGradeReport(args: {
     );
     for (const f of ev.factors) {
         lines.push(`  - ${f.name}: Cap PSA ${f.ceiling <= 5 ? '<=5' : f.ceiling} (${f.detail})`);
+    }
+    if (args.input) {
+        const items = listFlawItems(args.input, ev, { aiKeys: args.aiKeys });
+        lines.push('', `Every flaw counted (${items.length}):`);
+        if (items.length === 0) lines.push('  (none)');
+        for (const it of items) lines.push(`  - ${flawItemLine(it)}`);
     }
     return lines.join('\n');
 }
