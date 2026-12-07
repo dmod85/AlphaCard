@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { buildTitleFromSpecifics, resolveInsert } from '@/app/lib/title-from-specifics';
 import { buildEditorSaveSpecifics, getSpecificValue, type EditorSpec } from '@/app/lib/editor-specifics';
+import { EditableGridCell as EditableCell, SPECIFIC_CELL_MAX_WIDTH_CLASS } from '@/app/lib/editable-grid-cell';
 
 type NameValuePair = EditorSpec;
 
@@ -241,90 +242,6 @@ function SkeletonRow({ cols }: { cols: number }) {
         </td>
       ))}
     </tr>
-  );
-}
-
-/** Inline editable cell */
-function EditableCell({
-  value,
-  edited,
-  isEditing,
-  submitResult,
-  highlightEmpty,
-  onStartEdit,
-  onCommit,
-  onCancel,
-  onNavigate,
-}: {
-  value: string;
-  edited: boolean;
-  isEditing: boolean;
-  submitResult?: 'pending' | 'success' | string;
-  highlightEmpty?: boolean;
-  onStartEdit: () => void;
-  onCommit: (val: string) => void;
-  onCancel: () => void;
-  onNavigate?: (dir: 'up' | 'down' | 'left' | 'right') => void;
-}) {
-  const [draft, setDraft] = useState(value);
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (isEditing) {
-      setDraft(value);
-      setTimeout(() => inputRef.current?.select(), 0);
-    }
-  }, [isEditing, value]);
-
-  if (isEditing) {
-    return (
-      <input
-        ref={inputRef}
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => onCommit(draft)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') { e.preventDefault(); onCommit(draft); onNavigate?.(e.shiftKey ? 'up' : 'down'); }
-          if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
-          if (e.key === 'Tab') { e.preventDefault(); onCommit(draft); onNavigate?.(e.shiftKey ? 'left' : 'right'); }
-        }}
-        className="w-full min-w-[80px] max-w-[200px] bg-gray-800 border border-green-500/60 rounded px-2 py-0.5 text-xs text-white outline-none focus:border-green-400"
-        autoFocus
-      />
-    );
-  }
-
-  const isPending = submitResult === 'pending';
-  const isSuccess = submitResult === 'success';
-  const isError = submitResult && submitResult !== 'pending' && submitResult !== 'success';
-  const isFlaggedEmpty = highlightEmpty && !value && !edited && !isSuccess && !isError;
-
-  return (
-    <div
-      onClick={isPending ? undefined : onStartEdit}
-      className={`
-        group relative min-w-[60px] rounded px-1.5 py-0.5 text-xs cursor-text transition-all
-        ${isPending ? 'opacity-50 cursor-not-allowed' : 'hover:bg-gray-700/60'}
-        ${edited && !isSuccess && !isError ? 'bg-amber-500/10 border border-amber-500/30' : ''}
-        ${isSuccess ? 'bg-green-500/10 border border-green-500/30' : ''}
-        ${isError ? 'bg-red-500/10 border border-red-500/30' : ''}
-        ${isFlaggedEmpty ? 'bg-red-500/20 border border-red-500/40' : ''}
-      `}
-      title={isError ? String(submitResult) : edited ? 'Edited — click to change' : isFlaggedEmpty ? 'Missing required field — click to fill in' : 'Click to edit'}
-    >
-      {value ? (
-        <span className={isSuccess ? 'text-green-300' : isError ? 'text-red-300' : edited ? 'text-amber-200' : 'text-gray-200'}>
-          {value}
-        </span>
-      ) : (
-        <span className={isFlaggedEmpty ? 'text-red-400' : 'text-gray-700 group-hover:text-gray-500 transition-colors'}>—</span>
-      )}
-      {isSuccess && <span className="ml-1 text-green-400 text-[9px]">✓</span>}
-      {isError && <span className="ml-1 text-red-400 text-[9px]" title={String(submitResult)}>✗</span>}
-      {edited && !isSuccess && !isError && (
-        <span className="absolute -top-1 -right-1 w-1.5 h-1.5 bg-amber-400 rounded-full" />
-      )}
-    </div>
   );
 }
 
@@ -2308,7 +2225,7 @@ export default function ListingDetailsPage() {
               </th>
               {/* Specifics headers */}
               {columns.map((col) => (
-                <th key={col} className="px-3 py-3 text-left text-xs uppercase tracking-widest font-semibold whitespace-nowrap">
+                <th key={col} className={`px-3 py-3 text-left text-xs uppercase tracking-widest font-semibold whitespace-nowrap ${SPECIFIC_CELL_MAX_WIDTH_CLASS}`}>
                   <div className="flex items-center gap-1 group/hdr">
                     <span
                       className={`cursor-pointer select-none hover:text-gray-200 transition-colors ${sortCol === col ? 'text-green-400' : 'text-gray-500'}`}
@@ -2525,11 +2442,12 @@ export default function ListingDetailsPage() {
                         editingCell?.itemId === listing.itemId && editingCell?.col === col;
 
                       return (
-                        <td key={col} className="px-2 py-1.5 whitespace-nowrap">
+                        <td key={col} className={`px-2 py-1.5 ${isEditing ? '' : SPECIFIC_CELL_MAX_WIDTH_CLASS}`}>
                           <EditableCell
                             value={editedVal}
                             edited={isEdited}
                             isEditing={isEditing}
+                            truncate
                             submitResult={isItemPending ? 'pending' : submitResult}
                             highlightEmpty={HIGHLIGHT_EMPTY_COLS.has(col)}
                             onStartEdit={() => !isItemPending && startEdit(listing.itemId, col)}
