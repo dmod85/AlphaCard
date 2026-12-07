@@ -12,6 +12,7 @@ const NAV_ITEMS = [
   { href: '/listing-generator', label: 'Listing Generator', icon: '✨' },
   { href: '/bulk-list', label: 'Bulk List', icon: '🚀' },
   { href: '/rotation-check', label: 'Rotation Check', icon: '📐' },
+  { href: '/pre-grade', label: 'Pre-Grade', icon: '🏅' },
   { href: '/listing-details', label: 'Listing Details', icon: '🔎' },
   { href: '/analytics', label: 'Analytics', icon: '📊' },
 ];
