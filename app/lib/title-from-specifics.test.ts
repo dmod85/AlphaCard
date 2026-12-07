@@ -16,15 +16,17 @@ test('title uses Insert Set when only Insert Set is filled', () => {
     assert.equal(title, '2026 Topps Chrome - Mike Trout #91C-1 - 1991 Topps Baseball Los Angeles Angels');
 });
 
-test('title falls back to Insert when Insert Set is empty', () => {
+test('title does not fall back to Insert when Insert Set is empty', () => {
     const title = buildTitleFromSpecifics({ ...base, insertSet: '', insert: 'Greatest Hits' });
-    assert.equal(title, '2026 Topps Chrome - Mike Trout #91C-1 - Greatest Hits Los Angeles Angels');
+    assert.equal(title, '2026 Topps Chrome - Mike Trout #91C-1 Los Angeles Angels');
+    assert.ok(!title.includes('Greatest Hits'));
 });
 
-test('title falls back to Insert when Insert Set is blank or N/A', () => {
+test('title does not fall back to Insert when Insert Set is blank or N/A', () => {
     for (const insertSet of ['   ', 'N/A', 'n/a']) {
         const title = buildTitleFromSpecifics({ ...base, insertSet, insert: 'Greatest Hits' });
-        assert.equal(title, '2026 Topps Chrome - Mike Trout #91C-1 - Greatest Hits Los Angeles Angels', insertSet);
+        assert.equal(title, '2026 Topps Chrome - Mike Trout #91C-1 Los Angeles Angels', insertSet);
+        assert.ok(!title.includes('Greatest Hits'));
     }
 });
 
@@ -43,16 +45,17 @@ test('Insert Set of "Base" is dropped like Insert of "Base"', () => {
     assert.equal(title, '2026 Topps Chrome - Mike Trout #91C-1 Los Angeles Angels');
 });
 
-test('legacy callers that pass only insert behave as before', () => {
+test('legacy callers that pass only insert no longer put Insert in the title', () => {
     const title = buildTitleFromSpecifics({ ...base, insert: 'Greatest Hits' });
-    assert.equal(title, '2026 Topps Chrome - Mike Trout #91C-1 - Greatest Hits Los Angeles Angels');
+    assert.equal(title, '2026 Topps Chrome - Mike Trout #91C-1 Los Angeles Angels');
+    assert.ok(!title.includes('Greatest Hits'));
 });
 
-test('resolveInsert: Insert Set, then Insert, else empty', () => {
+test('resolveInsert uses Insert Set only, with no fallback to Insert', () => {
     assert.equal(resolveInsert('A', 'B'), 'A');
-    assert.equal(resolveInsert('', 'B'), 'B');
-    assert.equal(resolveInsert(undefined, 'B'), 'B');
-    assert.equal(resolveInsert(' N/A ', 'B'), 'B');
+    assert.equal(resolveInsert('', 'B'), '');
+    assert.equal(resolveInsert(undefined, 'B'), '');
+    assert.equal(resolveInsert(' N/A ', 'B'), '');
     assert.equal(resolveInsert('A', ''), 'A');
     assert.equal(resolveInsert('', ''), '');
     assert.equal(resolveInsert(undefined, undefined), '');
