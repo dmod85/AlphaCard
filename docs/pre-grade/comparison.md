@@ -35,7 +35,7 @@ Parity proof: the original script was run in Node against 30 scenarios and the o
 | Added | Why it makes sense |
 |---|---|
 | **Authenticity / alteration gate** (3 checks: trimming/dimensions, ink pattern/stock, altered surface) | The base never asks the first question a grader asks. Any tick forces a "NO-GRADE / do not submit" verdict, zero odds and a $0 graded value. A big money-saver that the base missed. |
-| **8-corner tap-to-cycle audit** (sharp / micro / white / ding) | More accurate than one dropdown for "which corners and how many". It folds into the base's five calibrated corner categories, so scores stay on the base calibration (see Dropped). |
+| **8-corner tap-to-cycle audit** (sharp / micro / white / ding) | More accurate than one dropdown for "which corners and how many". The eight corners fold into calibrated categories. After Dusten's 11:25 AM ET decision, the caps follow the checklist's stricter rules (see Decisions). |
 | **4-edge audit** (pass / rough cut / chip) | Same reasoning. One bad edge versus two maps onto the base's light vs heavy chipping, and rough cuts map onto the base's grace-point edge. |
 | **Print registration / focus check** (pass / minor = grace point / fail = cap 8) | Factory print quality is a real eye-appeal factor that none of the base's flaw types model. Inferred numbers: minor scores 9.2 with a 40% gem chance, fail scores 7.6 with an 8 cap. Both are flagged in the handoff. |
 | **Number boxes beside the centering sliders** | Precise entry on phones, where dragging a slider to exactly 57 is fiddly. Range clamps match the base's (front 50–85, back 50–95). |
@@ -55,8 +55,7 @@ Parity proof: the original script was run in Node against 30 scenarios and the o
 | **7-step wizard** (stepper, previous/next) | It would hide the live card map and force a linear flow. The base's single workspace shows everything at once, and the page keeps the checklist's *order of inspection* via numbered sections 1–6. |
 | **Checklist per-category surface radios** (scratch, dimple, gloss; front and back), and its eye-appeal rows for balance, specks and gloss | Fully covered, and more precisely, by the pin-based flaw mapper (type × zone × visibility × size, per side). Keeping both would double-count the same flaw. "Border balance" duplicates the centering sliders. |
 | **Checklist grading engine and odds** (fixed 75/22/3 and 35/55/10 tables, coarse centering caps of 6 for front >70 and back >90) | The base's continuous 6-bucket model and finer centering cutoffs are the more detailed model. Mixing two calibrations would give contradictory ceilings. |
-| **Checklist corner caps** (1 white = 8, 2 whites = 7, ding = 6) | The checklist contradicts itself (its own reference sheet says 2+ micro or 1 white = 8). The page reads the 8 corners but scores them with the base's calibrated categories (1 micro or 1 white = 9, 2+ soft = 8, any ding = 6). Open question below. |
-| **Foil / acetate stock option** | The base has no calibration for it, and inventing flaw modifiers would be guesswork. Open question below. |
+| **Foil / acetate stock option** | The base has no calibration for it. Dusten confirmed at 11:25 AM ET: no foil/acetate stock. |
 | **Manual 3-slider odds override** (10/9/≤8) | The base's EV uses the full 6-bucket live odds. A 3-bucket override would contradict that model and the page's own dashboard. |
 | **"Card logged to batch" prep tick** | Redundant: the batch queue shows that. |
 | **Checklist visual shell** (own CSS variables, Google fonts, Tailwind CDN script, toast and modal markup) | The page uses AlphaCard's existing dark Tailwind theme, layout and nav, with no external scripts or fonts. |
@@ -73,9 +72,19 @@ In the base, a front centering worse than 80/20 (PSA 4 cap) reached the probabil
 - **Saving to the batch** resets the card but keeps the grading fee, because comps and raw value are per card.
 - **Nothing is sent anywhere**: no API calls, no database, no env vars, no external services.
 
-## Open questions for Dusten
+## Decisions (Dusten, 11:25 AM ET, 7 Dec 2026)
 
-1. **Corner strictness:** use the base's calibration (1 white touch = PSA 9 ceiling, 2+ soft = 8), as built, or the checklist's stricter one (1 white = 8, 2 whites = 7)?
-2. **Foil / acetate stock:** want it as a fifth stock type? If so, what should it do differently, beyond the checklist tip about micro-scratches and foil lifting?
-3. **Persistence:** the batch lives in this browser only. Do you want it saved to your account (needs a table and a migration) so it follows you between phone and desktop? Not built, as the brief asked.
-4. **Print-quality numbers** (minor = grace point with a 40% gem chance; fail = cap 8) are my inference from the checklist. Adjust if you disagree.
+Answered when PR #26 was approved:
+
+1. **Corner strictness — use the checklist's stricter caps.** 1 white touch caps the grade at PSA 8 (was 9 under the base). 2 white touches cap it at PSA 7. A ding still caps at PSA 6. 1 micro-touch is still PSA 9, and 2+ micro-touches (or 1 white plus any micros) are still PSA 8.
+   - **3+ white touches stay at the same PSA 7 cap as 2.** This matches the checklist (`count of whites >= 2` → cap 7); it does not drop further unless a corner is dinged.
+   - **3+ micro-touches stay at the same PSA 8 cap as 2**, also matching the checklist (`count of micros >= 2`).
+   - Scores used: 1 white touch is 8.0 (cap 8); 2+ whites are 6.8 (cap 7). The other corner scores are unchanged.
+   - The reference guide on the page was updated to match.
+2. **No foil / acetate stock.**
+3. **Keep the batch queue browser-only.** No account-level table or migration.
+4. **Print-quality numbers** were not answered, so they stay as built (minor = grace point with a 40% gem chance; fail = cap 8).
+
+## Open questions
+
+The four questions above are settled. Nothing else is pending.
