@@ -2,6 +2,7 @@
 // package (same buyer / ship-to, one label). Pure, so it is unit-testable and
 // the local print script can use it. No 'server-only' and no Supabase here.
 import type { PackingSlipOrder } from '@/app/lib/packing-slip';
+import { resolveStoreBranding } from '@/app/lib/slip-store';
 
 /** The ebay_sales columns a combined slip reads (one row per line item). */
 export interface CombinedSlipRow {
@@ -118,7 +119,6 @@ export function buildCombinedSlipOrder(
         pictureUrl: row.picture_url,
       })),
     ),
-    storeName: store.storeName?.trim() || 'Packing Slip',
-    storeUrl: store.storeUrl?.trim() || null,
+    ...resolveStoreBranding(store),
   };
 }

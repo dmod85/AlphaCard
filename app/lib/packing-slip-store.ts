@@ -2,6 +2,7 @@ import 'server-only';
 import { supabaseAdmin } from '@/app/lib/supabase-admin';
 import { generatePackingSlipPdf, PackingSlipOrder } from '@/app/lib/packing-slip';
 import { fetchRepeatBuyerInfo, type RepeatBuyerClient } from '@/app/lib/repeat-buyer';
+import { resolveStoreBranding } from '@/app/lib/slip-store';
 
 /** Fields from ebay_sales that the packing slip needs. */
 export interface SlipSaleRow {
@@ -105,8 +106,7 @@ export function buildSlipOrder(
       soldFor: r.sold_for,
       pictureUrl: r.picture_url,
     })),
-    storeName: store.storeName?.trim() || 'Packing Slip',
-    storeUrl: store.storeUrl?.trim() || null,
+    ...resolveStoreBranding(store),
   };
 }
 

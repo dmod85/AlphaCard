@@ -97,11 +97,11 @@ test('uses the first row for order-level fields and maps every row as an item', 
     });
 });
 
-test('defaults storeName to Packing Slip and storeUrl to null', async () => {
+test('defaults storeName to GaleForce Cards and storeUrl to the public eBay store', async () => {
     const { buildSlipOrder } = await loadStore();
     const order = buildSlipOrder([row()], { storeName: '  ', storeUrl: '' });
-    assert.equal(order.storeName, 'Packing Slip');
-    assert.equal(order.storeUrl, null);
+    assert.equal(order.storeName, 'GaleForce Cards');
+    assert.equal(order.storeUrl, 'https://www.ebay.com/str/galeforcecards');
 });
 
 test('trims store name and url', async () => {
