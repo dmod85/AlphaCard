@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getValidToken, isOAuthToken, getEbayApiHeaders, getEbayApiUrl, clearTokenCache } from '@/app/lib/ebay-auth';
 import { supabaseAdmin } from '@/app/lib/supabase-admin';
+import { nameValueListXml } from '@/app/lib/specifics-xml';
 
 interface NameValuePair {
   name: string;
   value: string;
+  /** All values of a multi-valued specific (value is the first). Omit for the usual single value. */
+  values?: string[];
 }
 
 interface ReviseItem {
@@ -47,10 +50,7 @@ function buildReviseSpecificsRequest(item: ReviseItem, token: string): string {
 
   const specificsXml = item.specifics
     .filter((s) => s.name.trim() && s.value.trim())
-    .map(
-      (s) =>
-        `<NameValueList><Name>${escapeXml(s.name)}</Name><Value>${escapeXml(s.value)}</Value></NameValueList>`
-    )
+    .map((s) => nameValueListXml(s))
     .join('\n      ');
 
   const itemSpecificsXml = specificsXml
