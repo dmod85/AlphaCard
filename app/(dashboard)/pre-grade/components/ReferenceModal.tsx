@@ -66,7 +66,7 @@ export default function ReferenceModal({ onClose }: { onClose: () => void }) {
                             <li><strong className="text-white">Authenticity / trimming / altered surface:</strong> no-grade (N1–N9). Do not submit.</li>
                             <li><strong className="text-white">Crease, true cut (fiber break) or telegraphed bump:</strong> hard PSA 5–6 ceiling.</li>
                             <li><strong className="text-white">Front pen-tip dimple with missing color:</strong> PSA 6–7 on chrome, PSA 5–6 on paper.</li>
-                            <li><strong className="text-white">Corners (10x loupe):</strong> 1 micro-touch or white touch = max PSA 9; 2+ soft corners = max PSA 8; dinged or bent = PSA 6.</li>
+                            <li><strong className="text-white">Corners (10x loupe):</strong> 1 micro-touch = max PSA 9; 1 white touch = max PSA 8; 2+ micro-touches = max PSA 8; 2 or more white touches = max PSA 7 (3+ stay at 7); dinged or bent = PSA 6.</li>
                             <li><strong className="text-white">PSA 10 grace point:</strong> allows one trivial flaw (for example a minimal indirect-only back hairline or a pinpoint back chrome dimple). Two stack and drop the card to a PSA 9.</li>
                             <li><strong className="text-white">No 9.5:</strong> PSA skips half-grades on modern cards, so a borderline 10 is priced as a 9 first.</li>
                         </ul>

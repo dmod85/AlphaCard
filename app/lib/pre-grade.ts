@@ -468,7 +468,7 @@ export function evaluateSingleFlaw(flaw: Flaw, stock: StockId): EvaluatedFlaw {
 // Corners and edges
 // ---------------------------------------------------------------------------
 
-export type CornerCategory = 'razor_sharp' | 'whisper_soft' | 'visible_touch' | 'two_soft' | 'dinged';
+export type CornerCategory = 'razor_sharp' | 'whisper_soft' | 'visible_touch' | 'two_soft' | 'two_white' | 'dinged';
 export type EdgeCategory = 'clean' | 'minor_rough' | 'light_chipping' | 'heavy_chipping';
 
 interface Pillar {
@@ -482,8 +482,9 @@ interface Pillar {
 const CORNER_MAP: Record<CornerCategory, Pillar> = {
     razor_sharp: { ceiling: 10, score: 10, label: 'Razor Sharp (10x clean)' },
     whisper_soft: { ceiling: 9, score: 8.9, label: '1 Whisper-Soft Corner' },
-    visible_touch: { ceiling: 9, score: 8.3, label: '1 Visible White Touch' },
+    visible_touch: { ceiling: 8, score: 8.0, label: '1 Visible White Touch' },
     two_soft: { ceiling: 8, score: 7.5, label: '2+ Soft / Frayed Corners' },
+    two_white: { ceiling: 7, score: 6.8, label: '2+ White / Blunted Corners' },
     dinged: { ceiling: 6, score: 5.6, label: 'Dinged / Bent Corner' },
 };
 
@@ -494,13 +495,20 @@ const EDGE_MAP: Record<EdgeCategory, Pillar> = {
     heavy_chipping: { ceiling: 7, score: 6.5, label: 'Heavy Chipping / Edge Nick' },
 };
 
-/** Reduce the eight per-corner states to the base calculator's five calibrated categories. */
+/**
+ * Reduce the eight per-corner states to calibrated categories.
+ * Caps follow the checklist's stricter rules (Dusten, 11:25 AM ET 2026-12-07):
+ *   1 micro = 9; 1 white = 8; 2+ micros or 1 white + micros = 8; 2+ whites = 7; any ding = 6.
+ * 3+ white touches stay at the same PSA 7 cap as 2 (checklist: count of whites >= 2).
+ * 3+ micro touches stay at the same PSA 8 cap as 2 (checklist: count of micros >= 2).
+ */
 export function deriveCornerCategory(corners: Record<CornerKey, CornerState>): CornerCategory {
     const states = CORNER_KEYS.map(k => corners[k]);
     const dings = states.filter(s => s === 'ding').length;
     const whites = states.filter(s => s === 'white').length;
     const micros = states.filter(s => s === 'micro').length;
     if (dings >= 1) return 'dinged';
+    if (whites >= 2) return 'two_white';
     if (whites + micros >= 2) return 'two_soft';
     if (whites === 1) return 'visible_touch';
     if (micros === 1) return 'whisper_soft';

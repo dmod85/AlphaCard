@@ -198,15 +198,85 @@ test('centering: exact boundaries match the reference table shown on the page', 
 // Corners and edges (8-corner / 4-edge inputs fold into the base's categories)
 // ---------------------------------------------------------------------------
 
-test('corners: eight per-corner states reduce to the base calibration categories', () => {
+test('corners: eight per-corner states reduce to the calibrated categories, including 2+ whites', () => {
     const base = (): Record<CornerKey, CornerState> => cornersFor('razor_sharp');
     assert.equal(deriveCornerCategory(base()), 'razor_sharp');
     assert.equal(deriveCornerCategory({ ...base(), b_bl: 'micro' }), 'whisper_soft');
     assert.equal(deriveCornerCategory({ ...base(), b_bl: 'white' }), 'visible_touch');
+    // 2+ micros, or 1 white plus any micros, still fold into two_soft (cap 8)
     assert.equal(deriveCornerCategory({ ...base(), b_bl: 'micro', f_tr: 'micro' }), 'two_soft');
     assert.equal(deriveCornerCategory({ ...base(), b_bl: 'white', f_tr: 'micro', f_tl: 'micro' }), 'two_soft');
+    // 3+ micros (no whites) stay two_soft — same as 2, matching the checklist (count of micros >= 2)
+    assert.equal(deriveCornerCategory({ ...base(), b_bl: 'micro', f_tr: 'micro', f_tl: 'micro' }), 'two_soft');
+    assert.equal(deriveCornerCategory({ ...base(), b_bl: 'micro', f_tr: 'micro', f_tl: 'micro', f_br: 'micro' }), 'two_soft');
+    // 2 or more white touches are their own, stricter category (cap 7)
+    assert.equal(deriveCornerCategory({ ...base(), b_bl: 'white', f_tr: 'white' }), 'two_white');
+    // 3+ white touches are scored the same as 2 (checklist: count of whites >= 2 → cap 7)
+    assert.equal(deriveCornerCategory({ ...base(), b_bl: 'white', f_tr: 'white', f_tl: 'white' }), 'two_white');
+    assert.equal(deriveCornerCategory({ ...base(), b_bl: 'white', f_tr: 'white', f_tl: 'white', f_br: 'white' }), 'two_white');
+    // Whites win over micros when there are 2+ whites
+    assert.equal(deriveCornerCategory({ ...base(), b_bl: 'white', f_tr: 'white', f_tl: 'micro' }), 'two_white');
     assert.equal(deriveCornerCategory({ ...base(), b_bl: 'ding' }), 'dinged');
+    // A ding always wins, even with two white touches
     assert.equal(deriveCornerCategory({ ...base(), b_bl: 'ding', f_tr: 'micro' }), 'dinged');
+    assert.equal(deriveCornerCategory({ ...base(), b_bl: 'ding', f_tr: 'white', f_tl: 'white' }), 'dinged');
+});
+
+test('corners: stricter caps — 1 white touch = 8, 2 whites = 7, 3+ whites stay at 7', () => {
+    const input = createDefaultInput();
+
+    // 1 micro-touch is unchanged (PSA 9)
+    input.corners = { ...input.corners, f_tl: 'micro' };
+    let ev = evaluateCard(input);
+    assert.equal(ev.cornerCategory, 'whisper_soft');
+    assert.equal(ev.factors.find(f => f.name === 'Base Corners')!.ceiling, 9);
+    assert.equal(ev.overallCeiling, 9);
+
+    // 1 white touch now caps at PSA 8 (was 9 under the base calibration)
+    input.corners = { ...createDefaultInput().corners, f_tl: 'white' };
+    ev = evaluateCard(input);
+    assert.equal(ev.cornerCategory, 'visible_touch');
+    const oneWhite = ev.factors.find(f => f.name === 'Base Corners')!;
+    assert.equal(oneWhite.ceiling, 8);
+    assert.equal(oneWhite.score, 8.0);
+    assert.equal(oneWhite.detail, '1 Visible White Touch');
+    assert.equal(ev.overallCeiling, 8);
+
+    // 2 white touches cap at PSA 7
+    input.corners = { ...createDefaultInput().corners, f_tl: 'white', b_br: 'white' };
+    ev = evaluateCard(input);
+    assert.equal(ev.cornerCategory, 'two_white');
+    const twoWhite = ev.factors.find(f => f.name === 'Base Corners')!;
+    assert.equal(twoWhite.ceiling, 7);
+    assert.equal(twoWhite.score, 6.8);
+    assert.equal(twoWhite.detail, '2+ White / Blunted Corners');
+    assert.equal(ev.overallCeiling, 7);
+
+    // 3+ white touches stay at the same PSA 7 cap as 2 (checklist: count of whites >= 2)
+    input.corners = { ...createDefaultInput().corners, f_tl: 'white', f_tr: 'white', b_br: 'white' };
+    ev = evaluateCard(input);
+    assert.equal(ev.cornerCategory, 'two_white');
+    assert.equal(ev.factors.find(f => f.name === 'Base Corners')!.ceiling, 7);
+    assert.equal(ev.overallCeiling, 7);
+
+    input.corners = { ...createDefaultInput().corners, f_tl: 'white', f_tr: 'white', f_bl: 'white', b_br: 'white' };
+    ev = evaluateCard(input);
+    assert.equal(ev.factors.find(f => f.name === 'Base Corners')!.ceiling, 7);
+    assert.equal(ev.overallCeiling, 7);
+
+    // 2+ or 3+ micros still cap at PSA 8, not 7
+    input.corners = { ...createDefaultInput().corners, f_tl: 'micro', f_tr: 'micro', f_bl: 'micro' };
+    ev = evaluateCard(input);
+    assert.equal(ev.cornerCategory, 'two_soft');
+    assert.equal(ev.factors.find(f => f.name === 'Base Corners')!.ceiling, 8);
+    assert.equal(ev.overallCeiling, 8);
+
+    // A ding still forces PSA 6, ahead of any white-touch count
+    input.corners = { ...createDefaultInput().corners, f_tl: 'white', f_tr: 'white', b_br: 'ding' };
+    ev = evaluateCard(input);
+    assert.equal(ev.cornerCategory, 'dinged');
+    assert.equal(ev.factors.find(f => f.name === 'Base Corners')!.ceiling, 6);
+    assert.equal(ev.overallCeiling, 6);
 });
 
 test('edges: four per-edge states reduce to the base calibration categories', () => {
