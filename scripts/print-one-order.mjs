@@ -4,6 +4,7 @@ import path from 'path';
 import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
+import { describeSlipPdf, formatSlipPdfInfo } from './slip-pdf-info.mjs';
 
 // Print one packing slip for an order already stored in ebay_sales.
 // Does not wait for an eBay webhook, and ignores printed_at, so it can
@@ -73,9 +74,12 @@ function printPdf(sumatraPath, printerName, filePath) {
                 'lp',
                 ['-d', printerName, '-o', 'media=Letter', '-o', 'fit-to-page', '-o', 'InputSlot=Rear', '-o', 'orientation-requested=3', filePath],
                 { timeout: 60000 },
-                (err, _stdout, stderr) => {
+                (err, stdout, stderr) => {
                     if (err) reject(new Error(stderr || err.message));
-                    else resolve();
+                    else {
+                        console.log(`[print-agent] lp ${printerName}: ${String(stdout).trim() || 'sent'}`);
+                        resolve();
+                    }
                 }
             );
         }
@@ -185,6 +189,7 @@ async function main() {
     }
 
     const label = orderNumbers.join(' + ');
+    console.log(formatSlipPdfInfo(label, 'generated here', Buffer.from(pdfBytes), await describeSlipPdf(pdfBytes)));
     const safeName = orderNumbers.join('_').replace(/[^a-z0-9_-]/gi, '_');
     const pdfPath = path.join(os.tmpdir(), `packing-slip-${safeName}-${process.pid}.pdf`);
     fs.writeFileSync(pdfPath, Buffer.from(pdfBytes));

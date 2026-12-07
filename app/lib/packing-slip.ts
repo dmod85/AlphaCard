@@ -1,6 +1,7 @@
 import 'server-only';
 import { repeatBuyerLabel } from '@/app/lib/repeat-buyer';
 import { embedSlipImage } from '@/app/lib/slip-image';
+import { formatSlipDate } from '@/app/lib/slip-date';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -430,9 +431,7 @@ async function drawSlip(
   const rightColX = pageW - M - rightColW;
   const metaTop = y;
 
-  const dateStr = order.saleDate
-    ? new Date(order.saleDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
-    : null;
+  const dateStr = formatSlipDate(order.saleDate);
 
   const combinedOrders = order.orderNumbers && order.orderNumbers.length > 1 ? order.orderNumbers : null;
   const metaRows: [string, string | null][] = [
