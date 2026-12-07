@@ -44,6 +44,7 @@ import {
     serializeBatch,
     type BatchEntry,
 } from '../../lib/pre-grade-batch';
+import CenteringTool, { type CenteringValues } from './components/CenteringTool';
 import BatchQueue from './components/BatchQueue';
 import CardCanvas from './components/CardCanvas';
 import Dashboard from './components/Dashboard';
@@ -283,6 +284,12 @@ export default function PreGradePage() {
         patch(d => ({ ...d, centering: { ...d.centering, [key]: n } }));
     }
 
+    // Written by the photo tool. Values go through the same clamps as typing; the fields stay editable.
+    const applyMeasuredCentering = useCallback((values: CenteringValues) => {
+        for (const [key, v] of Object.entries(values) as [keyof PreGradeInput['centering'], number][]) setCentering(key, v);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
     const c = evaluation.centering;
     const insetX = 24; // % of card width that is border (preview only)
     const insetY = 20;
@@ -491,6 +498,7 @@ export default function PreGradePage() {
                             title="4. Centering (worst axis)"
                             aside={<span className={`px-2.5 py-0.5 rounded-full text-xs font-bold text-white ${gradeBg(c.ceiling)}`}>Ceiling: PSA {capLabel(c.ceiling)}</span>}
                         >
+                            <CenteringTool onApply={applyMeasuredCentering} />
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                                 <div className="space-y-4">
                                     {([
