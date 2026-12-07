@@ -1,6 +1,6 @@
 # /pre-grade centering tool ("Measure from photos")
 
-Front/back centering measured from a scan or photo, inside section 4 of /pre-grade.
+Front/back centering measured from a scan or photo, inside section 3 (was 4) of /pre-grade.
 
 - Upload (or drop) a front and a back image. Images are read through an object URL and a canvas
   in the browser tab and are never stored. URLs are revoked on replace/remove/unmount. The only upload

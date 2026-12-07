@@ -44,8 +44,8 @@ What changed:
 
 ## 3. Good-vs-bad example modals
 
-- An (i) button sits next to each grading section: corners, edges and print (section 3 header),
-  centering (section 4 header) and surface flaws ("Log surface / structural flaw").
+- An (i) button sits next to each grading section: corners, edges and print (section 2 header, was 3),
+  centering (section 3 header, was 4) and surface flaws ("Log surface / structural flaw").
 - Each opens a modal titled "<topic>: PSA 10 vs not a 10" with side-by-side examples:
   - Corners: razor sharp (10) → 1 micro-touch (cap 9) → 1 white touch (cap 8) → 2+ white touches (cap 7)
     → frayed / ding (cap 6).

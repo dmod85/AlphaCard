@@ -708,32 +708,7 @@ export default function PreGradePage() {
                         </Section>
 
                         <Section
-                            title="2. Authenticity & alteration gate"
-                            aside={evaluation.killSwitch ? <span className="text-xs font-semibold text-red-400">No-grade risk</span> : <span className="text-xs text-gray-500">Check first</span>}
-                        >
-                            <p className="text-xs text-gray-500">Tick anything that looks wrong. Any one of these means a no-grade (N1–N9) return, so do not submit.</p>
-                            {([
-                                ['dimensions', 'Dimensions or edge straightness look off', 'Compare against a known pack-pulled card for trimming or wavy cuts (N1 risk).'],
-                                ['ink', 'Ink pattern or stock looks wrong', 'Rosette dot pattern, crisp micro-text and authentic modern cardstock.'],
-                                ['altered', 'Surface looks altered', 'Aftermarket wax, polish, recoloring or a pressed-out crease (N4–N9 risk).'],
-                            ] as const).map(([key, title, sub]) => (
-                                <label key={key} className={`flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition ${input.gate[key] ? 'bg-red-500/10 border-red-500/50' : 'bg-gray-800/60 border-gray-800 hover:border-gray-700'}`}>
-                                    <input
-                                        type="checkbox"
-                                        checked={input.gate[key]}
-                                        onChange={e => patch(d => ({ ...d, gate: { ...d.gate, [key]: e.target.checked } }))}
-                                        className="mt-0.5 h-4 w-4 accent-red-500"
-                                    />
-                                    <span>
-                                        <span className={`block text-sm font-medium ${input.gate[key] ? 'text-red-300' : 'text-gray-200'}`}>{title}</span>
-                                        <span className="block text-xs text-gray-500">{sub}</span>
-                                    </span>
-                                </label>
-                            ))}
-                        </Section>
-
-                        <Section
-                            title="3. Corners, edges & print"
+                            title="2. Corners, edges & print"
                             aside={
                                 <div className="flex items-center gap-1.5">
                                     <span className="hidden sm:inline text-xs text-gray-500">10x loupe</span>
@@ -821,7 +796,7 @@ export default function PreGradePage() {
                         </Section>
 
                         <Section
-                            title="4. Centering (worst axis)"
+                            title="3. Centering (worst axis)"
                             aside={
                                 <div className="flex items-center gap-1.5">
                                     <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold text-white ${gradeBg(c.ceiling)}`}>Ceiling: PSA {capLabel(c.ceiling)}</span>
@@ -940,7 +915,7 @@ export default function PreGradePage() {
                         </Section>
 
                         <Section
-                            title="5. Interactive flaw mapper"
+                            title="4. Interactive flaw mapper"
                             aside={
                                 <div className="flex rounded-lg bg-gray-800 p-0.5">
                                     {(['front', 'back'] as const).map(s => (
@@ -958,7 +933,7 @@ export default function PreGradePage() {
                             }
                         >
                             <p className="text-xs text-gray-500">
-                                Click anywhere on the <strong className="text-gray-300">{activeSide}</strong> to drop a flaw pin, or pick a zone below. Pin colour shows the grade cap.
+                                Click anywhere on the <strong className="text-gray-300">{activeSide}</strong> to drop a flaw pin, or pick a zone below. Pin colour shows the grade cap. Scroll or pinch to zoom, drag to pan; the + / − / Fit buttons or keys + − 0 (when the mapper is focused) also zoom.
                             </p>
                             <CardCanvas
                                 side={activeSide}
@@ -1094,7 +1069,7 @@ export default function PreGradePage() {
                             </div>
                         </Section>
 
-                        <Section title="6. Prep-to-ship checklist" aside={<span className="text-xs text-gray-500">{prepDone} / {PREP_ITEMS.length}</span>}>
+                        <Section title="5. Prep-to-ship checklist" aside={<span className="text-xs text-gray-500">{prepDone} / {PREP_ITEMS.length}</span>}>
                             <div className="space-y-2">
                                 {PREP_ITEMS.map(item => (
                                     <label key={item.id} className="flex items-start gap-3 text-xs text-gray-300 cursor-pointer">
