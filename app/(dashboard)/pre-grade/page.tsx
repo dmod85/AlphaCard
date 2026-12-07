@@ -44,7 +44,24 @@ import {
     serializeBatch,
     type BatchEntry,
 } from '../../lib/pre-grade-batch';
-import CenteringTool, { type CenteringValues } from './components/CenteringTool';
+import {
+    AI_FLAW_LABELS,
+    DETAIL_TEXT_KEYS,
+    EMPTY_DETAILS,
+    applyAiToForm,
+    composeCardName,
+    detailsToForm,
+    mergeDetails,
+    proposeFromFlaws,
+    type AiFlaw,
+    type AiProcessResult,
+    type CardDetailsForm,
+    type DetailKey,
+} from '../../lib/pre-grade-ai';
+import type { SavedCardState, SaveStatus } from '../../lib/pre-grade-saved';
+import type { Guides } from '../../lib/centering-detect';
+import CenteringTool, { type CenteringToolHandle, type CenteringValues } from './components/CenteringTool';
+import SavedCards from './components/SavedCards';
 import BatchQueue from './components/BatchQueue';
 import CardCanvas from './components/CardCanvas';
 import Dashboard from './components/Dashboard';
@@ -88,6 +105,15 @@ const CORNER_POS: Record<'tl' | 'tr' | 'bl' | 'br', string> = {
     br: 'bottom-1 right-1',
 };
 
+interface AiMeta {
+    model: string;
+    processedAt: string;
+    photoIssues: string[];
+    isCard: boolean;
+    confidence: string;
+    dropped: number;
+}
+
 interface FlawForm {
     zone: ZoneId;
     type: FlawType;
@@ -130,6 +156,24 @@ export default function PreGradePage() {
     const [batchLoaded, setBatchLoaded] = useState(false);
     const [showRef, setShowRef] = useState(false);
     const [toast, setToast] = useState<string | null>(null);
+    // AI Process + saved cards (client state; photos are never saved)
+    const [details, setDetails] = useState<CardDetailsForm>(EMPTY_DETAILS);
+    const [manual, setManual] = useState<Set<string>>(() => new Set());
+    const [aiFlaws, setAiFlaws] = useState<AiFlaw[]>([]);
+    const [aiMeta, setAiMeta] = useState<AiMeta | null>(null);
+    const [showAiFlaws, setShowAiFlaws] = useState(true);
+    const [processing, setProcessing] = useState(false);
+    const [processError, setProcessError] = useState<string | null>(null);
+    const [photos, setPhotos] = useState({ front: false, back: false });
+    const [savedId, setSavedId] = useState<string | null>(null);
+    const [savedStatus, setSavedStatus] = useState<SaveStatus | null>(null);
+    const [saving, setSaving] = useState<SaveStatus | null>(null);
+    const [saveError, setSaveError] = useState<string | null>(null);
+    const [savedRefresh, setSavedRefresh] = useState(0);
+    const [savedGuides, setSavedGuides] = useState<{ front: Guides | null; back: Guides | null }>({ front: null, back: null });
+    const toolRef = useRef<CenteringToolHandle>(null);
+    const manualRef = useRef(manual);
+    manualRef.current = manual;
     const nextFlawId = useRef(1);
     const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -189,6 +233,8 @@ export default function PreGradePage() {
     }
 
     function removeFlaw(id: number) {
+        const aiId = input.flaws.find(f => f.id === id)?.aiId;
+        if (aiId) setAiFlaws(prev => prev.filter(f => f.id !== aiId));
         patch(d => ({ ...d, flaws: d.flaws.filter(f => f.id !== id) }));
         setHighlightedId(h => (h === id ? null : h));
     }
@@ -208,6 +254,7 @@ export default function PreGradePage() {
         setInput({ ...preset.input, flaws });
         setCardName(preset.cardName);
         setSku('');
+        clearAiAndSaved();
         setPending(null);
         setHighlightedId(null);
         setPrep(EMPTY_PREP);
@@ -215,10 +262,23 @@ export default function PreGradePage() {
         setForm(f => ({ ...f, zone: ZONES[preset.side][0].id }));
     }
 
+    function clearAiAndSaved() {
+        setDetails(EMPTY_DETAILS);
+        setManual(new Set());
+        setAiFlaws([]);
+        setAiMeta(null);
+        setProcessError(null);
+        setSavedId(null);
+        setSavedStatus(null);
+        setSaveError(null);
+        setSavedGuides({ front: null, back: null });
+    }
+
     function resetCard() {
         setInput(createDefaultInput());
         setCardName('');
         setSku('');
+        clearAiAndSaved();
         setPending(null);
         setHighlightedId(null);
         setPrep(EMPTY_PREP);
@@ -226,6 +286,166 @@ export default function PreGradePage() {
         setForm(DEFAULT_FORM);
         // Keep the grading fee (it rarely changes within a batch); comps are per card.
         setEvText(t => ({ ...DEFAULT_EV, fee: t.fee }));
+    }
+
+    // ---- manual-edit tracking (AI never overwrites these) ----------------------
+
+    const markManual = (key: string) => setManual(prev => (prev.has(key) ? prev : new Set(prev).add(key)));
+
+    function setDetail<K extends DetailKey>(key: K, value: CardDetailsForm[K]) {
+        setDetails(d => ({ ...d, [key]: value }));
+        markManual(`detail:${key}`);
+    }
+
+    // ---- AI Process ------------------------------------------------------------
+
+    function applyAiResult(result: AiProcessResult, model: string) {
+        const m = manualRef.current;
+        setAiFlaws(result.flaws);
+        setInput(prev => applyAiToForm(prev, proposeFromFlaws(result.flaws), m, () => nextFlawId.current++));
+        const merged = mergeDetails(details, detailsToForm(result.details), m);
+        setDetails(merged);
+        if (!m.has('cardName')) {
+            const name = composeCardName(merged);
+            if (name) setCardName(name);
+        }
+        setAiMeta({
+            model,
+            processedAt: new Date().toISOString(),
+            photoIssues: result.photoIssues,
+            isCard: result.isCard,
+            confidence: result.details.confidence,
+            dropped: result.dropped,
+        });
+        setHighlightedId(null);
+        setPending(null);
+        showToast(`AI found ${result.flaws.length} possible flaw${result.flaws.length === 1 ? '' : 's'}. Review and edit anything.`);
+    }
+
+    async function processPhotos() {
+        if (!toolRef.current || processing) return;
+        setProcessing(true);
+        setProcessError(null);
+        try {
+            const images = await toolRef.current.getProcessImages();
+            if (!images.length) throw new Error('Add a front or back photo first.');
+            const ctl = new AbortController();
+            const timer = setTimeout(() => ctl.abort(), 70_000);
+            let res: Response;
+            try {
+                res = await fetch('/api/pre-grade/process', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ images, centering: input.centering }),
+                    signal: ctl.signal,
+                });
+            } catch {
+                throw new Error(ctl.signal.aborted ? 'Process timed out. Try again.' : 'Could not reach the server. Check your connection and try again.');
+            } finally {
+                clearTimeout(timer);
+            }
+            const body = await res.json().catch(() => null);
+            if (!body) throw new Error(`Unexpected response from the server (HTTP ${res.status}). Are you still signed in?`);
+            if (!res.ok || !body.result) throw new Error(body.error?.message || `Process failed (HTTP ${res.status}).`);
+            applyAiResult(body.result as AiProcessResult, String(body.model ?? ''));
+        } catch (e) {
+            setProcessError(e instanceof Error ? e.message : 'Process failed.');
+        } finally {
+            setProcessing(false);
+        }
+    }
+
+    function deleteAiFlaw(id: string) {
+        const remaining = aiFlaws.filter(f => f.id !== id);
+        setAiFlaws(remaining);
+        setInput(prev => applyAiToForm(prev, proposeFromFlaws(remaining), manualRef.current, () => nextFlawId.current++));
+        setHighlightedId(null);
+    }
+
+    const onPhotosChange = useCallback((p: { front: boolean; back: boolean }) => setPhotos(p), []);
+
+    // ---- saved cards (Supabase via /api/pre-grade/cards; data only, never photos) ----
+
+    function buildSaveState(status: SaveStatus): SavedCardState {
+        const g = toolRef.current?.getGuides() ?? { front: null, back: null };
+        return {
+            ...(savedId ? { id: savedId } : {}),
+            status,
+            cardName,
+            sku,
+            details,
+            input,
+            guides: { front: g.front ?? savedGuides.front, back: g.back ?? savedGuides.back },
+            aiFlaws,
+            ai: { model: aiMeta?.model || null, processedAt: aiMeta?.processedAt || null },
+            ev: evText,
+        };
+    }
+
+    async function saveCard(status: SaveStatus) {
+        if (saving) return;
+        setSaving(status);
+        setSaveError(null);
+        try {
+            const res = await fetch('/api/pre-grade/cards', {
+                method: savedId ? 'PATCH' : 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(buildSaveState(status)),
+            });
+            const body = await res.json().catch(() => null);
+            if (!res.ok || !body?.card) throw new Error(body?.error || `Save failed (HTTP ${res.status}).`);
+            const saved = body.card as SavedCardState;
+            setSavedId(saved.id ?? null);
+            setSavedStatus(saved.status);
+            setSavedRefresh(n => n + 1);
+            showToast(status === 'final' ? 'Card saved' : 'Draft saved');
+        } catch (e) {
+            setSaveError(e instanceof Error ? e.message : 'Save failed.');
+        } finally {
+            setSaving(null);
+        }
+    }
+
+    function loadSaved(s: SavedCardState) {
+        const maxId = s.input.flaws.reduce((m, f) => Math.max(m, f.id), 0);
+        nextFlawId.current = Math.max(nextFlawId.current, maxId + 1);
+        setInput(s.input);
+        setCardName(s.cardName);
+        setSku(s.sku);
+        setDetails(s.details);
+        setEvText(s.ev.raw || s.ev.fee ? s.ev : DEFAULT_EV);
+        setAiFlaws(s.aiFlaws);
+        setAiMeta(s.ai.model ? { model: s.ai.model, processedAt: s.ai.processedAt ?? '', photoIssues: [], isCard: true, confidence: '', dropped: 0 } : null);
+        // What was saved counts as reviewed: a re-process only fills fields that are still empty/default.
+        const m = new Set<string>();
+        if (s.cardName) m.add('cardName');
+        for (const k of DETAIL_TEXT_KEYS) if (s.details[k]) m.add(`detail:${k}`);
+        if (s.details.rookie) m.add('detail:rookie');
+        if (s.details.insert) m.add('detail:insert');
+        for (const [k, v] of Object.entries(s.input.corners)) if (v !== 'sharp') m.add(`corner:${k}`);
+        for (const [k, v] of Object.entries(s.input.edges)) if (v !== 'pass') m.add(`edge:${k}`);
+        setManual(m);
+        setSavedGuides(s.guides);
+        setSavedId(s.id ?? null);
+        setSavedStatus(s.status);
+        setSaveError(null);
+        setProcessError(null);
+        setPending(null);
+        setHighlightedId(null);
+        setActiveSide('front');
+    }
+
+    async function openCard(id: string) {
+        try {
+            const res = await fetch(`/api/pre-grade/cards?id=${encodeURIComponent(id)}`, { cache: 'no-store' });
+            const body = await res.json().catch(() => null);
+            if (!res.ok || !body?.card) throw new Error(body?.error || `Could not open the card (HTTP ${res.status}).`);
+            loadSaved(body.card as SavedCardState);
+            showToast(`Opened "${(body.card as SavedCardState).cardName || 'card'}" for editing`);
+            if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
+        } catch (e) {
+            showToast(e instanceof Error ? e.message : 'Could not open the card');
+        }
     }
 
     // ---- output actions ------------------------------------------------------
@@ -352,6 +572,21 @@ export default function PreGradePage() {
                     ))}
                 </div>
 
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-gray-800 bg-gray-900 px-3 py-2" data-testid="save-bar">
+                    <span className="text-xs text-gray-400 mr-auto">
+                        {savedId ? <>Editing saved <strong className="text-gray-200">{savedStatus}</strong>. Saving updates it.</> : 'Not saved yet.'}
+                        {' '}Saves the form, details, centering and AI findings. Photos are never saved.
+                    </span>
+                    {saveError && <span role="alert" className="text-xs text-red-400 w-full order-last">{saveError}</span>}
+                    <button type="button" disabled={!!saving} onClick={() => void saveCard('draft')} className="px-3 py-1.5 rounded-lg text-xs border border-gray-700 bg-gray-800 text-gray-200 hover:text-white disabled:opacity-50">
+                        {saving === 'draft' ? 'Saving…' : 'Save draft'}
+                    </button>
+                    <button type="button" disabled={!!saving} onClick={() => void saveCard('final')} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-green-600 hover:bg-green-500 text-white disabled:opacity-50">
+                        {saving === 'final' ? 'Saving…' : 'Save'}
+                    </button>
+                    <a href="#saved-cards" className="px-3 py-1.5 rounded-lg text-xs border border-gray-700 bg-gray-800 text-gray-300 hover:text-white">Saved cards</a>
+                </div>
+
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                     {/* ---------------- LEFT: inspection inputs ---------------- */}
                     <div className="lg:col-span-7 space-y-5 min-w-0">
@@ -359,11 +594,45 @@ export default function PreGradePage() {
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                                 <div className="sm:col-span-2">
                                     <label htmlFor="pg-name" className={labelClass}>Card name / description</label>
-                                    <input id="pg-name" className={inputClass} value={cardName} onChange={e => setCardName(e.target.value)} placeholder="e.g. 2025 Topps Chrome #100 Refractor" />
+                                    <input id="pg-name" className={inputClass} value={cardName} onChange={e => { setCardName(e.target.value); markManual('cardName'); }} placeholder="e.g. 2025 Topps Chrome #100 Refractor" />
                                 </div>
                                 <div>
                                     <label htmlFor="pg-sku" className={labelClass}>SKU / lot ID (optional)</label>
                                     <input id="pg-sku" className={inputClass} value={sku} onChange={e => setSku(e.target.value)} placeholder="e.g. SUB-014" />
+                                </div>
+                            </div>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3" data-testid="card-details">
+                                {([
+                                    ['subject', 'Player / subject', 'e.g. Shohei Ohtani'],
+                                    ['year', 'Year', 'e.g. 2025'],
+                                    ['brand', 'Brand', 'e.g. Topps'],
+                                    ['set', 'Set', 'e.g. Topps Chrome'],
+                                    ['cardNumber', 'Card #', 'e.g. 100'],
+                                    ['parallel', 'Parallel / variation', 'e.g. Refractor'],
+                                    ['serial', 'Serial #', 'e.g. 12/99'],
+                                    ['sport', 'Sport', 'e.g. Baseball'],
+                                ] as const).map(([key, label, ph]) => (
+                                    <div key={key}>
+                                        <label htmlFor={`pg-d-${key}`} className={labelClass}>{label}</label>
+                                        <input id={`pg-d-${key}`} className={inputClass} value={details[key]} onChange={e => setDetail(key, e.target.value)} placeholder={ph} />
+                                    </div>
+                                ))}
+                                <label className="flex items-center gap-2 text-xs text-gray-300">
+                                    <input id="pg-d-rookie" type="checkbox" checked={details.rookie} onChange={e => setDetail('rookie', e.target.checked)} className="h-4 w-4 accent-green-500" />
+                                    Rookie (RC)
+                                </label>
+                                <label className="flex items-center gap-2 text-xs text-gray-300">
+                                    <input id="pg-d-insert" type="checkbox" checked={details.insert} onChange={e => setDetail('insert', e.target.checked)} className="h-4 w-4 accent-green-500" />
+                                    Insert
+                                </label>
+                                <div className="col-span-2 flex items-center">
+                                    <button
+                                        type="button"
+                                        onClick={() => { const n = composeCardName(details); if (n) { setCardName(n); markManual('cardName'); } }}
+                                        className="px-2.5 py-1 rounded-lg text-xs bg-gray-800 border border-gray-700 text-gray-300 hover:text-white"
+                                    >
+                                        Build card name from details
+                                    </button>
                                 </div>
                             </div>
                             <div>
@@ -436,10 +705,13 @@ export default function PreGradePage() {
                                                             key={key}
                                                             type="button"
                                                             aria-label={`${prefix === 'f' ? 'Front' : 'Back'} ${pos.toUpperCase()} corner: ${st.label}. Tap to change.`}
-                                                            onClick={() => patch(d => {
-                                                                const idx = CORNER_STATES.findIndex(s => s.id === d.corners[key]);
-                                                                return { ...d, corners: { ...d.corners, [key]: CORNER_STATES[(idx + 1) % CORNER_STATES.length].id } };
-                                                            })}
+                                                            onClick={() => {
+                                                                markManual(`corner:${key}`);
+                                                                patch(d => {
+                                                                    const idx = CORNER_STATES.findIndex(s => s.id === d.corners[key]);
+                                                                    return { ...d, corners: { ...d.corners, [key]: CORNER_STATES[(idx + 1) % CORNER_STATES.length].id } };
+                                                                });
+                                                            }}
                                                             className={`absolute ${CORNER_POS[pos]} w-[44%] min-h-11 rounded-md border text-[10px] leading-tight font-semibold px-1 py-1 transition ${CORNER_TONE[st.id]}`}
                                                         >
                                                             {pos.toUpperCase()}<br />{st.label}
@@ -466,7 +738,7 @@ export default function PreGradePage() {
                                                 ['minor', 'Rough cut (minor)', 'amber'],
                                                 ['fail', 'Chip / nick (cap 7–8)', 'red'],
                                             ] as const).map(([val, label, tone]) => (
-                                                <Chip key={val} tone={tone} active={input.edges[key] === val} onClick={() => patch(d => ({ ...d, edges: { ...d.edges, [key]: val as EdgeState } }))}>
+                                                <Chip key={val} tone={tone} active={input.edges[key] === val} onClick={() => { markManual(`edge:${key}`); patch(d => ({ ...d, edges: { ...d.edges, [key]: val as EdgeState } })); }}>
                                                     {label}
                                                 </Chip>
                                             ))}
@@ -498,7 +770,59 @@ export default function PreGradePage() {
                             title="4. Centering (worst axis)"
                             aside={<span className={`px-2.5 py-0.5 rounded-full text-xs font-bold text-white ${gradeBg(c.ceiling)}`}>Ceiling: PSA {capLabel(c.ceiling)}</span>}
                         >
-                            <CenteringTool onApply={applyMeasuredCentering} />
+                            <CenteringTool
+                                ref={toolRef}
+                                onApply={applyMeasuredCentering}
+                                aiFlaws={aiFlaws}
+                                showFlaws={showAiFlaws}
+                                onDeleteFlaw={deleteAiFlaw}
+                                onPhotosChange={onPhotosChange}
+                            />
+                            <div className="rounded-xl border border-gray-800 bg-gray-950/40 p-3 space-y-2" data-testid="ai-process">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => void processPhotos()}
+                                        disabled={!(photos.front || photos.back) || processing}
+                                        className="px-4 py-2 rounded-lg text-sm font-semibold bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-40 disabled:cursor-not-allowed"
+                                    >
+                                        {processing ? 'Processing…' : aiMeta ? 'Re-process' : 'Process'}
+                                    </button>
+                                    {aiFlaws.length > 0 && (
+                                        <Chip active={showAiFlaws} onClick={() => setShowAiFlaws(v => !v)} title="Show or hide the AI flaw boxes on the photos">
+                                            Show AI flaws ({aiFlaws.length})
+                                        </Chip>
+                                    )}
+                                    <span className="text-[11px] text-gray-500 min-w-0 flex-1">
+                                        {photos.front || photos.back
+                                            ? 'Sends the centered photo(s), resized, to Gemini to find flaws and read the card details. Fills the form; everything stays editable and fields you changed by hand are kept.'
+                                            : 'Add a front and/or back photo above, set the guides, then Process.'}
+                                    </span>
+                                </div>
+                                {processError && <p role="alert" className="text-xs text-red-400">{processError}{/still works by hand/.test(processError) ? '' : ' The form still works by hand.'}</p>}
+                                {aiMeta && (
+                                    <div className="text-[11px] text-gray-400 space-y-1">
+                                        {!aiMeta.isCard && <p className="text-amber-300">Gemini was not sure these photos show a trading card. Check everything it filled.</p>}
+                                        <p>
+                                            {aiFlaws.length} AI flaw{aiFlaws.length === 1 ? '' : 's'} ({aiFlaws.filter(f => f.side === 'front').length} front, {aiFlaws.filter(f => f.side === 'back').length} back)
+                                            {aiMeta.confidence && <> · details confidence: {aiMeta.confidence}</>}
+                                            {aiMeta.model && <> · {aiMeta.model}</>}
+                                        </p>
+                                        {aiMeta.photoIssues.length > 0 && <p>Photo notes: {aiMeta.photoIssues.join('; ')}</p>}
+                                    </div>
+                                )}
+                                {aiFlaws.length > 0 && (
+                                    <ul className="flex flex-wrap gap-1.5" aria-label="AI flaws">
+                                        {aiFlaws.map(f => (
+                                            <li key={f.id} className="flex items-center gap-1 rounded-md bg-gray-800 border border-gray-700 pl-2 pr-1 py-0.5 text-[11px] text-gray-300">
+                                                <span className="uppercase text-[9px] text-gray-500">{f.side}</span>
+                                                {AI_FLAW_LABELS[f.type]} · {f.severity} · {Math.round(f.confidence * 100)}%
+                                                <button type="button" onClick={() => deleteAiFlaw(f.id)} aria-label={`Delete AI flaw ${AI_FLAW_LABELS[f.type]}`} className="ml-0.5 h-5 w-5 rounded text-gray-500 hover:text-red-300 hover:bg-gray-700">×</button>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                )}
+                            </div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                                 <div className="space-y-4">
                                     {([
@@ -744,6 +1068,16 @@ export default function PreGradePage() {
                         </section>
                     </aside>
                 </div>
+
+                <SavedCards
+                    currentId={savedId}
+                    refreshKey={savedRefresh}
+                    onOpen={id => void openCard(id)}
+                    onDeleted={id => {
+                        if (id === savedId) { setSavedId(null); setSavedStatus(null); }
+                        showToast('Saved card deleted');
+                    }}
+                />
 
                 <BatchQueue
                     entries={batch}

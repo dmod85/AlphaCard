@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
     GUIDE_KEYS,
     SIDES,
@@ -34,15 +34,38 @@ import {
     zoomAt,
     type View,
 } from '@/app/lib/centering-view';
+import { AI_FLAW_LABELS, boxToScreen, cropScaleRect, type AiFlaw } from '@/app/lib/pre-grade-ai';
 import { Chip } from './shared';
 
 /**
  * Front/back centering measurement from photos. Photos are read with an object URL and a canvas in
- * this tab only: nothing is uploaded, saved, or sent anywhere, and the URL is revoked on replace/unmount.
+ * this tab; they are never saved anywhere and the URL is revoked on replace/unmount. The only time a
+ * photo leaves the tab is when the user presses Process: getProcessImages() hands the page a resized
+ * JPEG copy (cropped to the card) for that one AI request.
  * Writing to the form happens only through onApply; the form's own centering fields stay editable.
  */
 
 export type CenteringValues = { frontLR?: number; frontTB?: number; backLR?: number; backTB?: number };
+
+export interface CenteringToolHandle {
+    /** Resized JPEG (base64, no data: prefix) of each loaded face, cropped to its outer guides. */
+    getProcessImages: () => Promise<Array<{ side: CardFace; data: string }>>;
+    /** Current guides per face (null when that face has no photo). */
+    getGuides: () => { front: Guides | null; back: Guides | null };
+}
+
+interface CenteringToolProps {
+    onApply: (values: CenteringValues) => void;
+    /** AI findings to draw on the photos (card-relative boxes). */
+    aiFlaws?: AiFlaw[];
+    showFlaws?: boolean;
+    onDeleteFlaw?: (id: string) => void;
+    onPhotosChange?: (loaded: { front: boolean; back: boolean }) => void;
+}
+
+const PROCESS_STEPS: Array<[number, number]> = [[1600, 0.85], [1600, 0.7], [1200, 0.7]];
+const PROCESS_MAX_CHARS = 1_900_000; // keeps two faces under Vercel's 4.5 MB request limit
+const SEVERITY_COLOR = { minor: '#facc15', moderate: '#fb923c', major: '#ef4444' } as const;
 
 interface FaceState {
     url: string;
@@ -88,7 +111,7 @@ function runDetection(gray: Float32Array, dw: number, dh: number, W: number, cro
     return { detection, guides: scaleGuides(detection.guides, k), candidates: scaleCandidates(detection.candidates, k) };
 }
 
-export default function CenteringTool({ onApply }: { onApply: (values: CenteringValues) => void }) {
+const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(function CenteringTool({ onApply, aiFlaws = [], showFlaws = true, onDeleteFlaw, onPhotosChange }, ref) {
     const [face, setFace] = useState<CardFace>('front');
     const [faces, setFaces] = useState<Partial<Record<CardFace, FaceState>>>({});
     const [view, setView] = useState<View>({ s: 1, tx: 0, ty: 0 });
@@ -154,6 +177,41 @@ export default function CenteringTool({ onApply }: { onApply: (values: Centering
     useEffect(() => () => {
         for (const f of Object.values(state.current.faces)) if (f) URL.revokeObjectURL(f.url);
     }, []);
+
+    // ---- Process support (page asks for images / guides) ------------------------------------
+
+    useImperativeHandle(ref, () => ({
+        async getProcessImages() {
+            const out: Array<{ side: CardFace; data: string }> = [];
+            for (const f of ['front', 'back'] as const) {
+                const fs = state.current.faces[f], img = imgs.current[f];
+                if (!fs || !img) continue;
+                let data = '';
+                for (const [maxLong, quality] of PROCESS_STEPS) {
+                    const r = cropScaleRect(fs.guides.outer, fs.W, fs.H, maxLong);
+                    const canvas = document.createElement('canvas');
+                    canvas.width = r.dw; canvas.height = r.dh;
+                    const ctx = canvas.getContext('2d');
+                    if (!ctx) throw new Error('This browser cannot prepare the photo.');
+                    ctx.imageSmoothingQuality = 'high';
+                    ctx.drawImage(img, r.sx, r.sy, r.sw, r.sh, 0, 0, r.dw, r.dh);
+                    const url = canvas.toDataURL('image/jpeg', quality);
+                    data = url.slice(url.indexOf(',') + 1);
+                    if (data.length <= PROCESS_MAX_CHARS) break;
+                }
+                out.push({ side: f, data });
+            }
+            return out;
+        },
+        getGuides() {
+            const f = state.current.faces;
+            return { front: f.front?.guides ?? null, back: f.back?.guides ?? null };
+        },
+    }), []);
+
+    useEffect(() => {
+        onPhotosChange?.({ front: !!faces.front, back: !!faces.back });
+    }, [faces.front, faces.back, onPhotosChange]);
 
     // ---- loading a photo --------------------------------------------------------------------
 
@@ -348,7 +406,9 @@ export default function CenteringTool({ onApply }: { onApply: (values: Centering
 
     const narrow = vp.w > 0 && vp.w < 500;
     const LOUPE = narrow ? LOUPE_NARROW : LOUPE_WIDE;
-    const showLoupe = !narrow || dragging;
+    const flawsOnFace = showFlaws && aiFlaws.some(f => f.side === face);
+    // On phones, or when AI boxes are drawn (so it never covers a corner marker), the loupe shows only while dragging.
+    const showLoupe = dragging || (!narrow && !flawsOnFace);
 
     useEffect(() => {
         const canvas = loupeRef.current, img = imgs.current[face];
@@ -406,7 +466,7 @@ export default function CenteringTool({ onApply }: { onApply: (values: Centering
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                     <div className="text-xs font-semibold text-gray-200">Measure from photos</div>
-                    <div className="text-[11px] text-gray-500">Photos stay in this browser tab. Nothing is uploaded or saved.</div>
+                    <div className="text-[11px] text-gray-500">Photos stay in this browser tab and are never saved. Process sends a resized copy to Gemini for that one request.</div>
                 </div>
                 <div className="flex rounded-lg bg-gray-800 p-0.5" role="tablist" aria-label="Card side">
                     {(['front', 'back'] as const).map(f => (
@@ -497,6 +557,35 @@ export default function CenteringTool({ onApply }: { onApply: (values: Centering
                                 );
                             })}
                         </svg>
+                        {showFlaws && aiFlaws.filter(f => f.side === face).map(f => {
+                            const r = boxToScreen(f.box, cur.guides.outer, view);
+                            const color = SEVERITY_COLOR[f.severity];
+                            const w = Math.max(r.width, 8), h = Math.max(r.height, 8);
+                            return (
+                                <div
+                                    key={f.id}
+                                    data-testid="ai-flaw-box"
+                                    className="absolute pointer-events-none rounded-sm"
+                                    style={{ left: r.left - (w - r.width) / 2, top: r.top - (h - r.height) / 2, width: w, height: h, border: `2px solid ${color}`, opacity: f.confidence < 0.4 ? 0.55 : 1, borderStyle: f.confidence < 0.4 ? 'dashed' : 'solid' }}
+                                    title={`${AI_FLAW_LABELS[f.type]} · ${f.severity} · ${Math.round(f.confidence * 100)}%${f.note ? ` · ${f.note}` : ''}`}
+                                >
+                                    <span className="absolute -top-5 left-0 whitespace-nowrap rounded px-1 text-[10px] font-semibold text-gray-950" style={{ background: color }}>
+                                        {AI_FLAW_LABELS[f.type]}
+                                    </span>
+                                    {onDeleteFlaw && (
+                                        <button
+                                            type="button"
+                                            aria-label={`Delete AI marker: ${AI_FLAW_LABELS[f.type]}`}
+                                            onPointerDown={e => e.stopPropagation()}
+                                            onClick={e => { e.stopPropagation(); onDeleteFlaw(f.id); }}
+                                            className="pointer-events-auto absolute -right-3 -top-3 h-6 w-6 rounded-full bg-gray-900 border border-gray-500 text-[12px] leading-none text-gray-100 hover:bg-red-600"
+                                        >
+                                            ×
+                                        </button>
+                                    )}
+                                </div>
+                            );
+                        })}
                         <canvas
                             ref={loupeRef}
                             className={`absolute top-2 ${loupeLeft ? 'left-2' : 'right-2'} ${showLoupe ? '' : 'hidden'} rounded-full border-2 border-gray-200/80 shadow-lg pointer-events-none`}
@@ -602,5 +691,6 @@ export default function CenteringTool({ onApply }: { onApply: (values: Centering
             )}
         </div>
     );
-}
+});
 
+export default CenteringTool;
