@@ -1,15 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getValidToken, isOAuthToken, getEbayApiHeaders, getEbayApiUrl, clearTokenCache } from '@/app/lib/ebay-auth';
 import { supabaseAdmin } from '@/app/lib/supabase-admin';
-
-function decodeXml(str: string): string {
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
-}
+import { needsSpecificsRefresh, parseItemSpecificsXml, type EditorSpec } from '@/app/lib/editor-specifics';
 
 function buildGetItemRequest(itemId: string, token: string): string {
   const credentials = isOAuthToken(token)
@@ -29,27 +21,8 @@ function buildGetItemRequest(itemId: string, token: string): string {
 // Watcher counts change constantly, unlike specifics (which only change when
 // we explicitly revise them) — so a cached row is only "fresh enough" to skip
 // a GetItem call for this long before we re-fetch to keep the count current.
-const STATS_TTL_MS = 60 * 60 * 1000; // 1 hour
-
-export interface NameValuePair {
-  name: string;
-  value: string;
-}
-
-function parseSpecifics(xml: string): NameValuePair[] {
-  const specifics: NameValuePair[] = [];
-  // Use ItemSpecifics block first if available
-  const specificsBlock = xml.match(/<ItemSpecifics>([\s\S]*?)<\/ItemSpecifics>/)?.[1] ?? xml;
-  const nvRegex = /<NameValueList>([\s\S]*?)<\/NameValueList>/g;
-  let m;
-  while ((m = nvRegex.exec(specificsBlock)) !== null) {
-    const block = m[1];
-    const name = decodeXml((block.match(/<Name>(.*?)<\/Name>/)?.[1] || '').trim());
-    const value = decodeXml((block.match(/<Value>(.*?)<\/Value>/)?.[1] || '').trim());
-    if (name && value) specifics.push({ name, value });
-  }
-  return specifics;
-}
+// TTL lives in editor-specifics (1 hour) so the stale-re-read path is testable.
+export type NameValuePair = EditorSpec;
 
 async function fetchSpecificsForItem(
   itemId: string,
@@ -63,7 +36,7 @@ async function fetchSpecificsForItem(
       body: xml,
     });
     const text = await res.text();
-    const specifics = parseSpecifics(text);
+    const specifics = parseItemSpecificsXml(text);
     const watchCountRaw = text.match(/<WatchCount>(.*?)<\/WatchCount>/)?.[1];
     const watchCount = watchCountRaw !== undefined ? parseInt(watchCountRaw, 10) : null;
     return { itemId, specifics, watchCount };
@@ -125,12 +98,10 @@ export async function GET(request: NextRequest) {
     // Fetch (or re-fetch) when we've never seen the item, or its watcher count
     // is past the TTL — specifics themselves don't force a re-fetch, but come
     // along for free (and get refreshed too) whenever stats do.
-    const now = Date.now();
     const idsNeedingFetch = itemIds.filter((id) => {
       const row = cachedMap.get(id);
       if (!row) return true;
-      if (!row.statsUpdatedAt) return true;
-      return now - new Date(row.statsUpdatedAt).getTime() > STATS_TTL_MS;
+      return needsSpecificsRefresh(row.statsUpdatedAt);
     });
 
     let fetched: { itemId: string; specifics: NameValuePair[]; watchCount: number | null }[] = [];
