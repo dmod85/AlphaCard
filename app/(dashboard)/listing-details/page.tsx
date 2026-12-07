@@ -2,11 +2,9 @@
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { buildTitleFromSpecifics, resolveInsert } from '@/app/lib/title-from-specifics';
+import { buildEditorSaveSpecifics, getSpecificValue, type EditorSpec } from '@/app/lib/editor-specifics';
 
-interface NameValuePair {
-  name: string;
-  value: string;
-}
+type NameValuePair = EditorSpec;
 
 interface ActiveListing {
   itemId: string;
@@ -93,12 +91,6 @@ const FILTER_OPERATORS: { value: FilterOperator; label: string }[] = [
 
 function isValuelessOperator(op: FilterOperator): boolean {
   return op === 'is_empty' || op === 'is_not_empty';
-}
-
-function getSpecificValue(specifics: NameValuePair[], colName: string): string {
-  const lower = colName.toLowerCase().trim();
-  const pair = specifics.find((s) => s.name.toLowerCase().trim() === lower);
-  return pair?.value ?? '';
 }
 
 // Builds the listing description from its title — mirrors buildDescription()
@@ -1224,19 +1216,7 @@ export default function ListingDetailsPage() {
       const newDescription = itemEdits['__description__'] ?? undefined;
 
       // Merge specifics edits (exclude the __title__/__description__ keys)
-      const mergedMap = new Map<string, string>(baseSpecs.map((s) => [s.name.toLowerCase().trim(), s.value]));
-      const displayNames = new Map<string, string>(baseSpecs.map((s) => [s.name.toLowerCase().trim(), s.name]));
-
-      for (const [col, val] of Object.entries(itemEdits)) {
-        if (col === '__title__' || col === '__description__') continue;
-        const key = col.toLowerCase().trim();
-        mergedMap.set(key, val);
-        if (!displayNames.has(key)) displayNames.set(key, col);
-      }
-
-      const specifics: NameValuePair[] = Array.from(mergedMap.entries())
-        .filter(([, v]) => v.trim())
-        .map(([key, value]) => ({ name: displayNames.get(key) || key, value }));
+      const specifics: NameValuePair[] = buildEditorSaveSpecifics(baseSpecs, itemEdits);
 
       return { itemId, specifics, title: newTitle, description: newDescription };
     });
