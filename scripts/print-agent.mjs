@@ -5,6 +5,7 @@ import http from 'http';
 import path from 'path';
 import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
+import { describeSlipPdf, formatSlipPdfInfo } from './slip-pdf-info.mjs';
 import { createClient } from '@supabase/supabase-js';
 import { ordersForLabel, saveLabelCopy, scanNewLabels } from './label-print.mjs';
 import { planSlipForLabel, wasPrintedWithin, SLIP_DEDUPE_MS } from './label-match.mjs';
@@ -133,7 +134,10 @@ function printPdf(filePath) {
         ['-d', PRINTER_NAME, '-o', 'media=Letter', '-o', 'fit-to-page', '-o', 'InputSlot=Rear', '-o', 'orientation-requested=3', filePath],
         (err, stdout, stderr) => {
           if (err) reject(new Error(stderr || err.message));
-          else resolve();
+          else {
+            console.log(`[print-agent] lp ${PRINTER_NAME}: ${String(stdout).trim() || 'sent'}`);
+            resolve();
+          }
         }
       );
     }
@@ -160,6 +164,7 @@ async function printOrder(orderNumber) {
     const res = await fetch(slipUrl);
     if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
     const bytes = Buffer.from(await res.arrayBuffer());
+    console.log(formatSlipPdfInfo(orderNumber, 'downloaded, first print', bytes, await describeSlipPdf(bytes)));
 
     const tempFile = path.join(os.tmpdir(), `packing-slip-${orderNumber.replace(/[^a-z0-9-]/gi, '_')}.pdf`);
     fs.writeFileSync(tempFile, bytes);
@@ -274,6 +279,7 @@ async function printSlipFromSite(orderNumber) {
       const res = await fetch(data[0].packing_slip_url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const bytes = Buffer.from(await res.arrayBuffer());
+      console.log(formatSlipPdfInfo(orderNumber, 'downloaded, reprint', bytes, await describeSlipPdf(bytes)));
       const tempFile = path.join(os.tmpdir(), `packing-slip-${orderNumber.replace(/[^a-z0-9-]/gi, '_')}.pdf`);
       fs.writeFileSync(tempFile, bytes);
       await printPdf(tempFile);
@@ -302,12 +308,13 @@ function printSlipLocally(orderNumbers) {
     let err = '';
     let slipNotes = '';
     child.stderr.on('data', (chunk) => { err += chunk; slipNotes += chunk; });
-    child.stdout.on('data', (chunk) => { err += chunk; });
+    child.stdout.on('data', (chunk) => { err += chunk; slipNotes += chunk; });
     child.on('error', reject);
     child.on('exit', (code) => {
-      // Photo fetch problems are logged by the slip code. Show them even when the print succeeds.
+      // Photo fetch problems and the PDF/lp details are logged by the child. Show them even when the print succeeds.
       for (const line of slipNotes.split(/\r?\n/)) {
-        if (line.startsWith('[packing-slip]')) console.warn(`[print-agent] ${line}`);
+        if (line.startsWith('[print-agent]')) console.log(line);
+        else if (line.startsWith('[packing-slip]')) console.warn(`[print-agent] ${line}`);
       }
       if (code === 0) resolve();
       else reject(new Error(err.trim() || `print exited ${code}`));
