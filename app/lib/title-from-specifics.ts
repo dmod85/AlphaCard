@@ -9,16 +9,12 @@ import { canonicalizeTitleAcronyms } from '@/app/lib/listing-title';
 // build identical titles.
 export const TITLE_MAX_LENGTH = 80;
 
-// Live eBay listings carry this as the "Insert Set" item specific; older
-// listings here were filled in under "Insert". Use Insert Set when it has a
-// value and fall back to Insert when it's blank or "N/A". If both are filled
-// and differ, Insert Set wins.
-export function resolveInsert(insertSet: string | undefined, insert: string | undefined): string {
-  const filled = (v: string | undefined) => {
-    const s = (v ?? '').trim();
-    return s && s.toLowerCase() !== 'n/a' ? s : '';
-  };
-  return filled(insertSet) || filled(insert);
+// Live eBay listings carry this as the "Insert Set" item specific. Titles and
+// descriptions use Insert Set only — no fallback to the older "Insert" field.
+// The unused second argument is kept so existing call sites still type-check.
+export function resolveInsert(insertSet: string | undefined, _insert?: string): string {
+  const s = (insertSet ?? '').trim();
+  return s && s.toLowerCase() !== 'n/a' ? s : '';
 }
 
 export function buildTitleFromSpecifics(fields: {

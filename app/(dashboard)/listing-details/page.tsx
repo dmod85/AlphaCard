@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { buildTitleFromSpecifics, resolveInsert } from '@/app/lib/title-from-specifics';
 import { buildEditorSaveSpecifics, getSpecificValue, type EditorSpec } from '@/app/lib/editor-specifics';
 import { EditableGridCell as EditableCell, SPECIFIC_CELL_MAX_WIDTH_CLASS } from '@/app/lib/editable-grid-cell';
+import { LISTING_EDITOR_PRIORITY_COLS } from '@/app/lib/listing-editor-columns';
 
 type NameValuePair = EditorSpec;
 
@@ -20,19 +21,7 @@ interface ActiveListing {
   sku?: string;
 }
 
-const PRIORITY_COLS = [
-  'Sport',
-  'Player/Athlete',
-  'Team',
-  'Manufacturer',
-  'Set',
-  'Parallel/Variety',
-  'Insert',
-  'Card Number',
-  'League',
-  'Season',
-  'Year Manufactured',
-];
+const PRIORITY_COLS = [...LISTING_EDITOR_PRIORITY_COLS];
 
 // Columns that should be flagged when left blank on a listing
 const HIGHLIGHT_EMPTY_COLS = new Set(['Sport', 'Player/Athlete', 'Team', 'Manufacturer', 'Set']);
@@ -1048,7 +1037,7 @@ export default function ListingDetailsPage() {
     }
 
     // Columns whose changes should auto-rebuild the title
-    const TITLE_DRIVING_COLS = new Set(['Set', 'Player/Athlete', 'Card Number', 'Parallel/Variety', 'Insert', 'Insert Set', 'Team', 'Print Run']);
+    const TITLE_DRIVING_COLS = new Set(['Set', 'Player/Athlete', 'Card Number', 'Parallel/Variety', 'Insert Set', 'Team', 'Print Run']);
 
     setEdits((prev) => {
       const next = {
