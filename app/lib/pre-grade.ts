@@ -156,7 +156,17 @@ export type EdgeState = 'pass' | 'minor' | 'fail';
 
 export type CheckLevel = 'pass' | 'minor' | 'fail';
 
-/** `true` means the check FAILED. Any failure is a no-grade (N1-N9) kill switch. */
+/**
+ * `true` means the check FAILED. Kept so old saved drafts still validate; the page no longer shows these
+ * checks and evaluateCard always treats them as passed (step 2 removed).
+ */
+export const PASSED_GATE: AuthGate = { dimensions: false, ink: false, altered: false };
+
+/** Copy of the input with the removed step-2 gate forced to pass. */
+export function withPassedGate<T extends { gate: AuthGate }>(input: T): T {
+    return { ...input, gate: { ...PASSED_GATE } };
+}
+
 export interface AuthGate {
     dimensions: boolean;
     ink: boolean;
@@ -648,7 +658,10 @@ export function evaluateCard(input: PreGradeInput): Evaluation {
     const edgeCategory = deriveEdgeCategory(input.edges);
     const base = evaluateBasePillars(input.stock, cornerCategory, edgeCategory);
     const evaluatedFlaws = input.flaws.map(f => evaluateSingleFlaw(f, input.stock));
-    const killReasons = KILL_REASONS.filter(r => input.gate[r.key]).map(r => r.text);
+    // Step 2 (authenticity & alteration gate) was removed from the page: every card is treated as passing
+    // those checks, including old saved drafts that stored a failed gate.
+    const killReasons: string[] = [];
+    void KILL_REASONS;
     const killSwitch = killReasons.length > 0;
 
     const factors: Factor[] = [];

@@ -12,6 +12,7 @@ import {
     VISIBILITY_LABELS,
     ZONES,
     createDefaultInput,
+    withPassedGate,
     evaluateCard,
     type Flaw,
     type PreGradeInput,
@@ -59,6 +60,7 @@ export const isUuid = (v: unknown): v is string => typeof v === 'string' && UUID
 // ---- state -> row ---------------------------------------------------------------
 
 export function toRow(s: SavedCardState): Record<string, unknown> {
+    s = { ...s, input: withPassedGate(s.input) }; // step 2 removed: always stored as passed
     const ev = evaluateCard(s.input);
     return {
         status: s.status,
@@ -101,7 +103,8 @@ function guidesOk(v: unknown): v is Guides {
 
 export function fromRow(row: Record<string, any>): SavedCardState {
     const fi = isObj(row.form_inputs) ? row.form_inputs : {};
-    const input = checkInput(fi.input) === null ? (fi.input as PreGradeInput) : createDefaultInput();
+    // Step 2 (authenticity & alteration gate) was removed: old drafts that stored a failure load as passed.
+    const input = withPassedGate(checkInput(fi.input) === null ? (fi.input as PreGradeInput) : createDefaultInput());
     const evRaw = isObj(fi.ev) ? fi.ev : {};
     const ev = { ...EMPTY_EV };
     for (const k of Object.keys(EMPTY_EV) as (keyof EvTextState)[]) if (typeof evRaw[k] === 'string') ev[k] = evRaw[k];

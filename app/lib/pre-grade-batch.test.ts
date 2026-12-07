@@ -58,17 +58,17 @@ test('createBatchEntry snapshots the evaluation for a clean card', () => {
     assert.equal(e.verdict, 'Submit');
 });
 
-test('createBatchEntry: blank name, kill-switch, low ceiling and flaws list', () => {
+test('createBatchEntry: blank name, low ceiling and flaws list (stored gate failure ignored: step 2 removed)', () => {
     const input: PreGradeInput = { ...createDefaultInput(), gate: { dimensions: false, ink: true, altered: false } };
     input.centering = { frontLR: 63, frontTB: 50, backLR: 50, backTB: 50 };
     const evaluation = evaluateCard(input);
     const money = evaluateEV(evaluation, ev);
     const e = createBatchEntry({ cardName: '   ', sku: '', input, evaluation, money, evInputs: ev, now: 5 });
     assert.equal(e.desc, 'Untitled Modern Card');
-    assert.equal(e.ceiling, 'NO-GRADE');
+    assert.notEqual(e.ceiling, 'NO-GRADE');
     assert.equal(e.worstFront, '63/37');
     assert.equal(e.verdict, 'Sell Raw');
-    assert.match(e.flaws, /Authenticity/);
+    assert.doesNotMatch(e.flaws, /Authenticity/);
 
     const low = createDefaultInput();
     low.corners.f_tl = 'ding';

@@ -306,24 +306,21 @@ test('corners and edges feed the weakest-link ceiling and the desk breakdown', (
 // Authenticity gate (added from the checklist)
 // ---------------------------------------------------------------------------
 
-test('gate: a failed authenticity/alteration check flags no-grade risk and a do-not-submit verdict', () => {
+test('gate (step 2 removed): a stored failed authenticity/alteration check is always treated as passed', () => {
     const input = createDefaultInput();
     assert.equal(evaluateCard(input).killSwitch, false);
 
     input.gate = { dimensions: true, ink: false, altered: false };
     const ev = evaluateCard(input);
-    assert.equal(ev.killSwitch, true);
-    assert.deepEqual(ev.killReasons, ['Trimming / dimension mismatch (N1 risk)']);
-    assert.deepEqual(ev.probs, { 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0 });
-    assert.equal(ev.overallCeiling, 5);
+    assert.equal(ev.killSwitch, false);
+    assert.deepEqual(ev.killReasons, []);
+    assert.equal(ev.overallCeiling, 10);
 
     const money = evaluateEV(ev, { raw: 50, fee: 25, v10: 160, v9: 65, v8: 35 });
-    assert.equal(money.verdict, 'do_not_submit');
-    assert.equal(money.gross, 0);
-    assert.equal(money.net, -75);
+    assert.notEqual(money.verdict, 'do_not_submit');
 
     input.gate = { dimensions: true, ink: true, altered: true };
-    assert.equal(evaluateCard(input).killReasons.length, 3);
+    assert.equal(evaluateCard(input).killReasons.length, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -465,5 +462,5 @@ test('report: includes card, SKU, ceiling, odds, limiting factor and desk breakd
     const flagged = evaluateCard({ ...createDefaultInput(), gate: { dimensions: false, ink: true, altered: false } });
     const t2 = formatPreGradeReport({ cardName: '', sku: '', stock: 'matte', evaluation: flagged, money: evaluateEV(flagged, { raw: 1, fee: 1, v10: 1, v9: 1, v8: 1 }) });
     assert.match(t2, /Card: Untitled Modern Card/);
-    assert.match(t2, /DO NOT SUBMIT/);
+    assert.doesNotMatch(t2, /DO NOT SUBMIT/); // step 2 removed: gate always passes
 });
