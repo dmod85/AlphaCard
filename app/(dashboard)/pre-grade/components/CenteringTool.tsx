@@ -61,7 +61,13 @@ interface CenteringToolProps {
     showFlaws?: boolean;
     onDeleteFlaw?: (id: string) => void;
     onPhotosChange?: (loaded: { front: boolean; back: boolean }) => void;
+    /** Live photo + guides per face, for the flaw mapper's background (browser-only object URLs). */
+    onPhotosUpdate?: (photos: MapperPhotos) => void;
 }
+
+/** One uploaded centering photo and its current guides (full-resolution image pixels). */
+export interface MapperPhotoSource { url: string; W: number; H: number; guides: Guides }
+export type MapperPhotos = { front: MapperPhotoSource | null; back: MapperPhotoSource | null };
 
 const PROCESS_STEPS: Array<[number, number]> = [[1600, 0.85], [1600, 0.7], [1200, 0.7]];
 const PROCESS_MAX_CHARS = 1_900_000; // keeps two faces under Vercel's 4.5 MB request limit
@@ -111,7 +117,7 @@ function runDetection(gray: Float32Array, dw: number, dh: number, W: number, cro
     return { detection, guides: scaleGuides(detection.guides, k), candidates: scaleCandidates(detection.candidates, k) };
 }
 
-const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(function CenteringTool({ onApply, aiFlaws = [], showFlaws = true, onDeleteFlaw, onPhotosChange }, ref) {
+const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(function CenteringTool({ onApply, aiFlaws = [], showFlaws = true, onDeleteFlaw, onPhotosChange, onPhotosUpdate }, ref) {
     const [face, setFace] = useState<CardFace>('front');
     const [faces, setFaces] = useState<Partial<Record<CardFace, FaceState>>>({});
     const [view, setView] = useState<View>({ s: 1, tx: 0, ty: 0 });
@@ -212,6 +218,15 @@ const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(functi
     useEffect(() => {
         onPhotosChange?.({ front: !!faces.front, back: !!faces.back });
     }, [faces.front, faces.back, onPhotosChange]);
+
+    useEffect(() => {
+        if (!onPhotosUpdate) return;
+        const pick = (f: CardFace): MapperPhotoSource | null => {
+            const fs = faces[f];
+            return fs ? { url: fs.url, W: fs.W, H: fs.H, guides: fs.guides } : null;
+        };
+        onPhotosUpdate({ front: pick('front'), back: pick('back') });
+    }, [faces, onPhotosUpdate]);
 
     // ---- loading a photo --------------------------------------------------------------------
 
