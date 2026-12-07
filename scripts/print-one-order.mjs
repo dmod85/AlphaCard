@@ -4,7 +4,7 @@ import path from 'path';
 import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
-import { resolveStoreBranding } from '../app/lib/slip-store.ts';
+import { resolveStoreBranding } from '../app/lib/slip-store-defaults.mjs';
 import { describeSlipPdf, formatSlipPdfInfo } from './slip-pdf-info.mjs';
 
 // Print one packing slip for an order already stored in ebay_sales.
