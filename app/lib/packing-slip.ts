@@ -1,5 +1,6 @@
 import 'server-only';
 import { repeatBuyerLabel } from '@/app/lib/repeat-buyer';
+import { embedSlipImage } from '@/app/lib/slip-image';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -97,19 +98,7 @@ async function embedLogo(pdfDoc: PDFDocument): Promise<PDFImage | null> {
 }
 
 async function embedItemImage(pdfDoc: PDFDocument, url: string | null) {
-  if (!url) return null;
-  try {
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('png') || url.toLowerCase().endsWith('.png')) {
-      return await pdfDoc.embedPng(bytes);
-    }
-    return await pdfDoc.embedJpg(bytes);
-  } catch {
-    return null;
-  }
+  return embedSlipImage(pdfDoc, url);
 }
 
 async function embedQrCode(pdfDoc: PDFDocument, data: string) {

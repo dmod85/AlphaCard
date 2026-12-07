@@ -300,10 +300,15 @@ function printSlipLocally(orderNumbers) {
       env: process.env,
     });
     let err = '';
-    child.stderr.on('data', (chunk) => { err += chunk; });
+    let slipNotes = '';
+    child.stderr.on('data', (chunk) => { err += chunk; slipNotes += chunk; });
     child.stdout.on('data', (chunk) => { err += chunk; });
     child.on('error', reject);
     child.on('exit', (code) => {
+      // Photo fetch problems are logged by the slip code. Show them even when the print succeeds.
+      for (const line of slipNotes.split(/\r?\n/)) {
+        if (line.startsWith('[packing-slip]')) console.warn(`[print-agent] ${line}`);
+      }
       if (code === 0) resolve();
       else reject(new Error(err.trim() || `print exited ${code}`));
     });
