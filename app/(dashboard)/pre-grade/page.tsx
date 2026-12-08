@@ -62,6 +62,17 @@ import type { SavedCardState, SaveStatus } from '../../lib/pre-grade-saved';
 import type { Guides } from '../../lib/centering-detect';
 import CenteringTool, { type CenteringToolHandle, type CenteringValues, type MapperPhotos } from './components/CenteringTool';
 import { DEFAULT_PHOTO_OPACITY, outerRectOf } from '../../lib/mapper-photo';
+import {
+    rotateAiFlawsForSide,
+    rotateCornersForSide,
+    rotateEdges,
+    rotateManualMarks,
+    rotatePinPct,
+    rotateFlawsForSide,
+    turnsDegrees,
+    type QuarterTurns,
+    type TurnDirection,
+} from '../../lib/photo-rotate';
 import { listFlawItems } from '../../lib/pre-grade-flaw-items';
 import type { MapperPhoto } from './components/CardCanvas';
 import SavedCards from './components/SavedCards';
@@ -190,7 +201,22 @@ export default function PreGradePage() {
     const [mapperSources, setMapperSources] = useState<MapperPhotos>({ front: null, back: null });
     const [mapperPhotoOn, setMapperPhotoOn] = useState(true);
     const [mapperOpacity, setMapperOpacity] = useState(DEFAULT_PHOTO_OPACITY);
-    const onPhotosUpdate = useCallback((p: MapperPhotos) => setMapperSources(p), []);
+    const photoTurnsRef = useRef<{ front: QuarterTurns; back: QuarterTurns }>({ front: 0, back: 0 });
+    const uploadedUrls = useRef<{ front: string | null; back: string | null }>({ front: null, back: null });
+    const onPhotosUpdate = useCallback((p: MapperPhotos) => {
+        setMapperSources(p);
+        // Rotation tracking for the readout only (overlay re-mapping happens in onPhotoRotated).
+        // A new upload or a removed photo goes back to 0; a rotation keeps the uploaded URL as originalUrl.
+        const next = { ...photoTurnsRef.current };
+        for (const f of ['front', 'back'] as const) {
+            const src = p[f];
+            const original = src ? (src.originalUrl ?? src.url) : null;
+            if (original !== uploadedUrls.current[f]) next[f] = src?.turns ?? 0;
+            uploadedUrls.current[f] = original;
+        }
+        photoTurnsRef.current = next;
+        setPhotoTurns(prev => (prev.front === next.front && prev.back === next.back ? prev : next));
+    }, []);
     const [savedGuides, setSavedGuides] = useState<{ front: Guides | null; back: Guides | null }>({ front: null, back: null });
     const toolRef = useRef<CenteringToolHandle>(null);
     const manualRef = useRef(manual);
@@ -389,6 +415,39 @@ export default function PreGradePage() {
     }
 
     const onPhotosChange = useCallback((p: { front: boolean; back: boolean }) => setPhotos(p), []);
+
+    // ---- rotate the card photo -------------------------------------------------------------
+    // The centering tool rotates the pixels and re-maps its guides; here the flaw pins, AI boxes,
+    // corner grades (and the shared edge grades, only when both faces end up turned the same way)
+    // move with it so every overlay stays on the same spot of the card.
+    const [photoTurns, setPhotoTurns] = useState<{ front: QuarterTurns; back: QuarterTurns }>({ front: 0, back: 0 });
+
+    const onPhotoRotated = useCallback((face: Side, delta: QuarterTurns) => {
+        if (delta === 0) return;
+        const before = photoTurnsRef.current;
+        const after = { ...before, [face]: (((before[face] + delta) % 4) as QuarterTurns) };
+        photoTurnsRef.current = after;
+        setPhotoTurns(after);
+        // Edges are one set of four for the whole card. Turn them only if the other face is turned the same.
+        const other: Side = face === 'front' ? 'back' : 'front';
+        // ...or when the other face has no photo at all.
+        const edgesTurn: QuarterTurns = after[face] === after[other] || !photos[other] ? delta : 0;
+        setInput(prev => ({
+            ...prev,
+            flaws: rotateFlawsForSide(prev.flaws, face, delta),
+            corners: rotateCornersForSide(prev.corners, face, delta),
+            edges: rotateEdges(prev.edges, edgesTurn),
+        }));
+        setAiFlaws(prev => rotateAiFlawsForSide(prev, face, delta));
+        setManual(prev => rotateManualMarks(prev, face, delta, edgesTurn !== 0));
+        if (face === activeSide) {
+            setPending(p => (p ? rotatePinPct(p.x, p.y, delta) : p));
+        }
+    }, [activeSide, photos]);
+
+    const rotateActivePhoto = (action: TurnDirection | 'reset') => {
+        void toolRef.current?.rotatePhoto(activeSide, action);
+    };
 
     // ---- saved cards (Supabase via /api/pre-grade/cards; data only, never photos) ----
 
@@ -812,6 +871,7 @@ export default function PreGradePage() {
                                 onDeleteFlaw={deleteAiFlaw}
                                 onPhotosChange={onPhotosChange}
                                 onPhotosUpdate={onPhotosUpdate}
+                                onPhotoRotated={onPhotoRotated}
                             />
                             <div className="rounded-xl border border-gray-800 bg-gray-950/40 p-3 space-y-2" data-testid="ai-process">
                                 <div className="flex flex-wrap items-center gap-2">
@@ -965,6 +1025,13 @@ export default function PreGradePage() {
                                             />
                                             <span className="font-mono w-8">{Math.round(mapperOpacity * 100)}%</span>
                                         </label>
+                                        <span className="inline-flex items-center gap-1" data-testid="mapper-rotate-controls" role="group" aria-label={`Rotate ${activeSide} card photo`}>
+                                            <button type="button" onClick={() => rotateActivePhoto('ccw')} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-1 text-gray-300 hover:text-white" aria-label="Rotate card image 90° left" title="Rotate 90° left">↺ Left</button>
+                                            <button type="button" onClick={() => rotateActivePhoto('cw')} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-1 text-gray-300 hover:text-white" aria-label="Rotate card image 90° right" title="Rotate 90° right">↻ Right</button>
+                                            {photoTurns[activeSide] !== 0 && (
+                                                <button type="button" onClick={() => rotateActivePhoto('reset')} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-1 text-gray-300 hover:text-white" title="Back to the uploaded orientation">Reset ({turnsDegrees(photoTurns[activeSide])}°)</button>
+                                            )}
+                                        </span>
                                     </>
                                 ) : (
                                     <span className="text-gray-500">Add a {activeSide} photo in the centering tool to use it as the background here. Photos are not saved.</span>
