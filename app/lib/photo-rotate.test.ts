@@ -2,6 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
     borderFill,
+    STEP_FINE_H,
+    STEP_MAIN_H,
+    STEP_QUARTER_H,
+    addHundredths,
+    degreesToHundredths,
+    formatHundredths,
+    hundredthsToDegrees,
+    normalizeHundredths,
+    sameGuides,
     formatAngle,
     makeXform,
     normalizeAngle,
@@ -36,17 +45,20 @@ test('angles wrap into (-180, 180] and format with a sign', () => {
     assert.equal(normalizeAngle(-180), 180);
     assert.equal(normalizeAngle(360), 0);
     assert.equal(Object.is(normalizeAngle(-360), -0), false);
-    assert.equal(formatAngle(3), '+3°');
-    assert.equal(formatAngle(-3), '-3°');
-    assert.equal(formatAngle(0), '0°');
-    assert.equal(formatAngle(-0.04), '0°');
+    assert.equal(formatAngle(3), '+3.00°');
+    assert.equal(formatAngle(-3), '-3.00°');
+    assert.equal(formatAngle(0), '0.00°');
+    assert.equal(formatAngle(-0.004), '0.00°');
+    assert.equal(formatAngle(0.35), '+0.35°');
+    assert.equal(formatAngle(-0.1), '-0.10°');
+    assert.equal(formatAngle(181), '-179.00°');
 });
 
 test('1° steps accumulate: 5 left steps then Reset', () => {
     let a = 0;
     for (let i = 0; i < 5; i++) a = normalizeAngle(a - 1);
     assert.equal(a, -5);
-    assert.equal(formatAngle(a), '-5°');
+    assert.equal(formatAngle(a), '-5.00°');
     a = 0; // Reset
     assert.equal(a, 0);
     let b = 0;
@@ -410,4 +422,77 @@ test('90° detection buffer is an exact permutation of the original pixels', () 
     assert.deepEqual([r.dw, r.dh], [5, 8]);
     // original (x, y) -> new (h - 1 - y, x)
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) assert.equal(r.gray[x * r.dw + (h - 1 - y)], gray[y * w + x]);
+});
+
+// ---- fine steps: 0.25° and 0.1°, stored as integer hundredths -------------------------------------
+
+test('steps: main Left/Right are 0.25°, fine is 0.1°, quarter turn is 90°', () => {
+    assert.equal(STEP_MAIN_H, 25);
+    assert.equal(STEP_FINE_H, 10);
+    assert.equal(STEP_QUARTER_H, 9000);
+    assert.equal(hundredthsToDegrees(STEP_MAIN_H), 0.25);
+    assert.equal(hundredthsToDegrees(STEP_FINE_H), 0.1);
+});
+
+test('no float drift: 40 fine steps of 0.1° = 4.00° exactly, 4 main steps of 0.25° = 1.00° exactly', () => {
+    let h = 0;
+    for (let i = 0; i < 40; i++) h = addHundredths(h, STEP_FINE_H);
+    assert.equal(h, 400);
+    assert.equal(hundredthsToDegrees(h), 4);
+    assert.equal(formatHundredths(h), '+4.00°');
+
+    let m = 0;
+    for (let i = 0; i < 4; i++) m = addHundredths(m, STEP_MAIN_H);
+    assert.equal(m, 100);
+    assert.equal(formatHundredths(m), '+1.00°');
+
+    let l = 0;
+    for (let i = 0; i < 40; i++) l = addHundredths(l, -STEP_FINE_H);
+    assert.equal(l, -400);
+    assert.equal(formatHundredths(l), '-4.00°');
+});
+
+test('mixed steps then Reset = 0; wrapping past 180° keeps hundredths exact', () => {
+    let h = 0;
+    for (const s of [STEP_MAIN_H, STEP_FINE_H, STEP_MAIN_H, -STEP_FINE_H, STEP_FINE_H, -STEP_MAIN_H, STEP_MAIN_H]) h = addHundredths(h, s);
+    assert.equal(h, 60); // 0.25 + 0.10 + 0.25 - 0.10 + 0.10 - 0.25 + 0.25
+    assert.equal(formatHundredths(h), '+0.60°');
+    h = 0; // Reset
+    assert.equal(h, 0);
+    assert.equal(addHundredths(17990, STEP_MAIN_H), -17985);
+    assert.equal(addHundredths(-17990, -STEP_FINE_H), 18000);
+    assert.equal(normalizeHundredths(36000), 0);
+    assert.equal(Object.is(normalizeHundredths(-36000), -0), false);
+});
+
+test('hundredths <-> degrees round trip is exact for every 0.01° from -180 to 180', () => {
+    for (let h = -17999; h <= 18000; h++) assert.equal(degreesToHundredths(hundredthsToDegrees(h)), h);
+});
+
+test('overlay round trip at 0.1°: a point mapped 0 -> 0.1° -> 0 comes back within 1e-6 px, and pins/guides likewise', () => {
+    const W0 = 3000, H0 = 4000;
+    const t0 = makeXform(W0, H0, hundredthsToDegrees(0));
+    const t1 = makeXform(W0, H0, hundredthsToDegrees(addHundredths(0, STEP_FINE_H)));
+    assert.equal(t1.angle, 0.1);
+    const p = { x: 812.3, y: 2750.9 };
+    const q = remapImagePoint(t0, t1, p.x, p.y);
+    assert.ok(Math.hypot(q.x - p.x, q.y - p.y) > 0.5, 'a 0.1° turn does move a point far from the centre');
+    const r = remapImagePoint(t1, t0, q.x, q.y);
+    near(r.x, p.x, 1e-6); near(r.y, p.y, 1e-6);
+
+    // 40 fine steps out and back, each derived from the base guides: exactly the original guides
+    const base = { angle: 0, guides: G };
+    let h = 0;
+    for (let i = 0; i < 40; i++) h = addHundredths(h, STEP_FINE_H);
+    const tilted = guidesFromBase(base, 300, 500, hundredthsToDegrees(h));
+    assert.ok(!sameGuides(tilted, G, 1e-9));
+    const back = guidesFromBase(base, 300, 500, hundredthsToDegrees(0));
+    assert.ok(sameGuides(back, G, 1e-9));
+    // pins: 0 -> +0.1° (40 times) -> Reset
+    const g0 = G.outer, gh = tilted.outer;
+    const to = makeXform(300, 500, hundredthsToDegrees(h));
+    const from = makeXform(300, 500, 0);
+    const pin = remapPin(12, 88, from, to, g0, gh)!;
+    const pinBack = remapPin(pin.x, pin.y, to, from, gh, g0)!;
+    near(pinBack.x, 12, 1e-9); near(pinBack.y, 88, 1e-9);
 });
