@@ -21,23 +21,54 @@ export const MAX_ROTATED_PIXELS = 16_000_000;
 /** Detection runs on a copy with the long side at most this many pixels (matches the centering tool). */
 export const DETECT_LONG_SIDE = 1000;
 
-/** An angle change request: relative degrees, or back to the uploaded orientation. */
-export type RotateAction = { step: number } | 'reset';
+/** An angle change request: relative hundredths of a degree, or back to the uploaded orientation. */
+export type RotateAction = { stepH: number } | 'reset';
 
-/** Wrap any angle (degrees) into (-180, 180]. Fractions are kept. */
+// ---- angles as integer hundredths of a degree -----------------------------------------------------
+// Every stored angle is an integer count of 0.01° (so 0.1° = 10, 0.25° = 25). Adding integers never drifts:
+// 40 steps of 0.1° is exactly 400 hundredths = 4.00°. Degrees (h / 100) are only derived for trig and display.
+
+/** Main Left / Right step: 0.25°. */
+export const STEP_MAIN_H = 25;
+/** Fine step: 0.1° (small fine buttons, or Shift-click on a main button). */
+export const STEP_FINE_H = 10;
+/** Quarter turn: 90°. */
+export const STEP_QUARTER_H = 9000;
+
+const TURN_H = 36000;
+
+/** Wrap an integer count of hundredths into (-18000, 18000]. */
+export function normalizeHundredths(h: number): number {
+    if (!Number.isFinite(h)) return 0;
+    h = Math.round(h);
+    let a = h % TURN_H;
+    if (a > TURN_H / 2) a -= TURN_H;
+    if (a <= -TURN_H / 2) a += TURN_H;
+    return a === 0 ? 0 : a;
+}
+
+/** Hundredths of a degree -> degrees. */
+export const hundredthsToDegrees = (h: number): number => normalizeHundredths(h) / 100;
+
+/** Degrees -> integer hundredths (rounded to the nearest 0.01°). */
+export const degreesToHundredths = (deg: number): number => normalizeHundredths(Math.round(deg * 100));
+
+/** Add a step (in hundredths) to an angle (in hundredths), wrapped. */
+export const addHundredths = (angleH: number, stepH: number): number => normalizeHundredths(angleH + stepH);
+
+/** Wrap any angle (degrees) into (-180, 180], snapped to hundredths of a degree. */
 export function normalizeAngle(deg: number): number {
-    if (!Number.isFinite(deg)) return 0;
-    let a = deg % 360;
-    if (a > 180) a -= 360;
-    if (a <= -180) a += 360;
-    return a === 0 ? 0 : a; // no negative zero
+    return hundredthsToDegrees(degreesToHundredths(deg));
 }
 
-/** "+3°", "-3°", "0°". */
+/** "+0.35°", "-1.25°", "0.00°" (always two decimals). Takes degrees. */
 export function formatAngle(deg: number): string {
-    const a = Math.round(normalizeAngle(deg) * 10) / 10;
-    return a > 0 ? `+${a}°` : `${a}°`;
+    const h = degreesToHundredths(deg);
+    return `${h > 0 ? '+' : h < 0 ? '-' : ''}${(Math.abs(h) / 100).toFixed(2)}°`;
 }
+
+/** Same as formatAngle, but takes integer hundredths. */
+export const formatHundredths = (h: number): string => formatAngle(h / 100);
 
 /** Which quarter turn the card's corner labels follow: the nearest multiple of 90° (0..3). */
 export function quarterIndex(deg: number): 0 | 1 | 2 | 3 {

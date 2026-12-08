@@ -36,13 +36,15 @@ import {
 } from '@/app/lib/centering-view';
 import { AI_FLAW_LABELS, boxToScreen, cropScaleRect, type AiFlaw } from '@/app/lib/pre-grade-ai';
 import { Chip } from './shared';
+import RotateControls from './RotateControls';
 import {
     borderFill,
     fillCss,
-    formatAngle,
     guidesFromBase,
     makeXform,
-    normalizeAngle,
+    addHundredths,
+    degreesToHundredths,
+    hundredthsToDegrees,
     rotatedGray,
     sameGuides,
     type Fill,
@@ -116,8 +118,8 @@ interface FaceState {
     /** Uploaded photo size in pixels (never changes while this photo is loaded). */
     W0: number;
     H0: number;
-    /** Degrees applied to the uploaded photo, clockwise positive, in (-180, 180]. */
-    angle: number;
+    /** Angle applied to the uploaded photo, clockwise positive, as integer hundredths of a degree (0.01° steps, no float drift). */
+    angleH: number;
     /** Detection grayscale of the UPLOADED photo; every rotated buffer is sampled from this one. */
     grayOrig: GrayBuf;
     /** The photo's border colour: fills the blank corners when the canvas is expanded. */
@@ -296,14 +298,14 @@ const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(functi
         rotatePhoto: (f, action) => rotateFace(f, action),
         getRotations() {
             const f = state.current.faces;
-            return { front: f.front?.angle ?? 0, back: f.back?.angle ?? 0 };
+            return { front: hundredthsToDegrees(f.front?.angleH ?? 0), back: hundredthsToDegrees(f.back?.angleH ?? 0) };
         },
     }));
 
     // ---- rotate ------------------------------------------------------------------------------
 
     const originals = useRef<Partial<Record<CardFace, HTMLImageElement>>>({});
-    /** The angle each face is heading to; clicks only move this, one render loop per face catches up. */
+    /** The angle (hundredths of a degree) each face is heading to; clicks only move this, one render loop per face catches up. */
     const targetAngle = useRef<Partial<Record<CardFace, number>>>({});
     const loops = useRef<Partial<Record<CardFace, Promise<number>>>>({});
     const [rotating, setRotating] = useState(false);
@@ -313,7 +315,7 @@ const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(functi
         const fs = state.current.faces[f];
         const original = originals.current[f];
         if (!fs || !original) return false;
-        const xf = makeXform(fs.W0, fs.H0, target);
+        const xf = makeXform(fs.W0, fs.H0, hundredthsToDegrees(target));
         const url = xf.angle === 0 ? fs.originalUrl : await renderRotated(original, xf, fs.fill);
         const img = xf.angle === 0 ? original : await loadImage(url);
         const latest = state.current.faces[f];
@@ -323,17 +325,17 @@ const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(functi
         }
         // Guides come from the last hand-set/detected guides at their own angle, so Reset is exact.
         const edited = !sameGuides(latest.guides, latest.guideOut);
-        const guideBase: GuideBase = edited ? { angle: latest.angle, guides: latest.guides } : latest.guideBase;
+        const guideBase: GuideBase = edited ? { angle: hundredthsToDegrees(latest.angleH), guides: latest.guides } : latest.guideBase;
         const guides = guidesFromBase(guideBase, latest.W0, latest.H0, xf.angle);
         // Detection buffer: sampled from the ORIGINAL buffer, flat fill outside it. Fresh snap candidates.
         const gray = rotatedGray(latest.grayOrig, xf, latest.fill.gray);
         const det = runDetection(gray.gray, gray.dw, gray.dh, xf.W, latest.cropped);
         const next: FaceState = {
             ...latest, url, W: xf.W, H: xf.H, gray: gray.gray, dw: gray.dw, dh: gray.dh,
-            detection: det.detection, candidates: det.candidates, guides, guideBase, guideOut: guides, angle: xf.angle,
+            detection: det.detection, candidates: det.candidates, guides, guideBase, guideOut: guides, angleH: degreesToHundredths(xf.angle),
         };
         const ev: RotationEvent = {
-            face: f, from: makeXform(latest.W0, latest.H0, latest.angle), to: xf,
+            face: f, from: makeXform(latest.W0, latest.H0, hundredthsToDegrees(latest.angleH)), to: xf,
             oldOuter: latest.guides.outer, newOuter: guides.outer,
         };
         if (latest.url !== latest.originalUrl) URL.revokeObjectURL(latest.url);
@@ -353,8 +355,8 @@ const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(functi
     function rotateFace(f: CardFace, action: RotateAction): Promise<number> {
         const fs = state.current.faces[f];
         if (!fs || !originals.current[f]) return Promise.resolve(0);
-        const from = targetAngle.current[f] ?? fs.angle;
-        targetAngle.current[f] = action === 'reset' ? 0 : normalizeAngle(from + action.step);
+        const from = targetAngle.current[f] ?? fs.angleH;
+        targetAngle.current[f] = action === 'reset' ? 0 : addHundredths(from, action.stepH);
         const running = loops.current[f];
         if (running) return running;
         const loop = (async () => {
@@ -363,7 +365,7 @@ const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(functi
                 for (;;) {
                     const cur = state.current.faces[f];
                     const want = targetAngle.current[f];
-                    if (!cur || want === undefined || normalizeAngle(want) === cur.angle) break;
+                    if (!cur || want === undefined || want === cur.angleH) break;
                     if (!(await renderAt(f, want))) break;
                 }
             } catch (err) {
@@ -371,10 +373,10 @@ const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(functi
             } finally {
                 delete loops.current[f];
                 const now = state.current.faces[f];
-                targetAngle.current[f] = now?.angle;
+                targetAngle.current[f] = now?.angleH;
                 setRotating(Object.keys(loops.current).length > 0);
             }
-            return state.current.faces[f]?.angle ?? 0;
+            return hundredthsToDegrees(state.current.faces[f]?.angleH ?? 0);
         })();
         loops.current[f] = loop;
         return loop;
@@ -388,7 +390,7 @@ const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(functi
         if (!onPhotosUpdate) return;
         const pick = (f: CardFace): MapperPhotoSource | null => {
             const fs = faces[f];
-            return fs ? { url: fs.url, W: fs.W, H: fs.H, guides: fs.guides, angle: fs.angle, originalUrl: fs.originalUrl } : null;
+            return fs ? { url: fs.url, W: fs.W, H: fs.H, guides: fs.guides, angle: hundredthsToDegrees(fs.angleH), originalUrl: fs.originalUrl } : null;
         };
         onPhotosUpdate({ front: pick('front'), back: pick('back') });
     }, [faces, onPhotosUpdate]);
@@ -415,7 +417,7 @@ const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(functi
             const det = runDetection(gray, dw, dh, W, false);
             const fs: FaceState = {
                 url, name: file.name, W, H, gray, dw, dh, ...det, touched: false, cropped: false, originalUrl: url,
-                W0: W, H0: H, angle: 0, grayOrig: { gray, dw, dh }, fill: borderFill(rgba, dw, dh),
+                W0: W, H0: H, angleH: 0, grayOrig: { gray, dw, dh }, fill: borderFill(rgba, dw, dh),
                 guideBase: { angle: 0, guides: det.guides }, guideOut: det.guides,
             };
             targetAngle.current[f] = 0;
@@ -868,17 +870,8 @@ const CenteringTool = forwardRef<CenteringToolHandle, CenteringToolProps>(functi
                         <Chip active={autoFill} onClick={() => setAutoFill(v => !v)} title="Write the measured ratios into the centering fields after each adjustment">Auto-fill form</Chip>
                         <Chip active={cur.cropped} tone="amber" onClick={() => redetect(!cur.cropped)} title="Treat the photo edge as the card edge">Cropped to card edge</Chip>
                         <button type="button" onClick={() => redetect(cur.cropped)} className="px-3 py-1.5 rounded-lg text-xs border border-gray-700 bg-gray-800 text-gray-300 hover:text-white">Re-detect</button>
-                        <span className="inline-flex items-center gap-1" data-testid="centering-rotate-controls" role="group" aria-label={`Rotate ${face} photo`}>
-                            <button type="button" onClick={() => { void rotateFace(face, { step: -1 }); }} className="px-2.5 py-1.5 rounded-lg text-xs border border-gray-700 bg-gray-800 text-gray-300 hover:text-white" aria-label="Rotate photo 1° left" title="Rotate 1° counter-clockwise">↺ Left</button>
-                            <span className="min-w-[2.75rem] text-center text-xs tabular-nums text-gray-200" data-testid="centering-rotate-angle" aria-live="polite" title="Current rotation (clockwise is +)">{formatAngle(cur.angle)}</span>
-                            <button type="button" onClick={() => { void rotateFace(face, { step: 1 }); }} className="px-2.5 py-1.5 rounded-lg text-xs border border-gray-700 bg-gray-800 text-gray-300 hover:text-white" aria-label="Rotate photo 1° right" title="Rotate 1° clockwise">↻ Right</button>
-                            <button type="button" onClick={() => { void rotateFace(face, { step: -90 }); }} className="px-2.5 py-1.5 rounded-lg text-xs border border-gray-700 bg-gray-800 text-gray-300 hover:text-white" aria-label="Rotate photo 90° left" title="Rotate 90° counter-clockwise">↺ 90°</button>
-                            <button type="button" onClick={() => { void rotateFace(face, { step: 90 }); }} className="px-2.5 py-1.5 rounded-lg text-xs border border-gray-700 bg-gray-800 text-gray-300 hover:text-white" aria-label="Rotate photo 90° right" title="Rotate 90° clockwise">↻ 90°</button>
-                            {cur.angle !== 0 && (
-                                <button type="button" onClick={() => { void rotateFace(face, 'reset'); }} className="px-2.5 py-1.5 rounded-lg text-xs border border-gray-700 bg-gray-800 text-gray-300 hover:text-white" title="Back to the uploaded orientation (0°)">Reset</button>
-                            )}
-                            {rotating && <span className="text-[11px] text-gray-500" aria-hidden="true">…</span>}
-                        </span>
+                        <RotateControls variant="centering" testId="centering-rotate-controls" noun={`${face} photo`}
+                            angleH={cur.angleH} busy={rotating} onRotate={a => { void rotateFace(face, a); }} />
                         <button type="button" onClick={() => fileRef.current?.click()} className="px-3 py-1.5 rounded-lg text-xs border border-gray-700 bg-gray-800 text-gray-300 hover:text-white">Replace photo</button>
                         <button type="button" onClick={removePhoto} className="px-3 py-1.5 rounded-lg text-xs border border-gray-700 bg-gray-800 text-gray-300 hover:text-red-300">Remove</button>
                         <button

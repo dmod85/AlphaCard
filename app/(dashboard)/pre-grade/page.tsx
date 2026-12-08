@@ -60,10 +60,11 @@ import {
 } from '../../lib/pre-grade-ai';
 import type { SavedCardState, SaveStatus } from '../../lib/pre-grade-saved';
 import type { Guides } from '../../lib/centering-detect';
+import RotateControls from './components/RotateControls';
 import CenteringTool, { type CenteringToolHandle, type CenteringValues, type MapperPhotos } from './components/CenteringTool';
 import { DEFAULT_PHOTO_OPACITY, outerRectOf } from '../../lib/mapper-photo';
 import {
-    formatAngle,
+    degreesToHundredths,
     quarterDelta,
     remapAiFlawsForSide,
     remapFlawsForSide,
@@ -1008,16 +1009,8 @@ export default function PreGradePage() {
                                             />
                                             <span className="font-mono w-8">{Math.round(mapperOpacity * 100)}%</span>
                                         </label>
-                                        <span className="inline-flex items-center gap-1" data-testid="mapper-rotate-controls" role="group" aria-label={`Rotate ${activeSide} card photo`}>
-                                            <button type="button" onClick={() => rotateActivePhoto({ step: -1 })} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-1 text-gray-300 hover:text-white" aria-label="Rotate card image 1° left" title="Rotate 1° counter-clockwise">↺ Left</button>
-                                            <span className="min-w-[2.75rem] text-center tabular-nums text-gray-200" data-testid="mapper-rotate-angle" aria-live="polite" title="Current rotation (clockwise is +)">{formatAngle(photoAngle)}</span>
-                                            <button type="button" onClick={() => rotateActivePhoto({ step: 1 })} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-1 text-gray-300 hover:text-white" aria-label="Rotate card image 1° right" title="Rotate 1° clockwise">↻ Right</button>
-                                            <button type="button" onClick={() => rotateActivePhoto({ step: -90 })} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-1 text-gray-300 hover:text-white" aria-label="Rotate card image 90° left" title="Rotate 90° counter-clockwise">↺ 90°</button>
-                                            <button type="button" onClick={() => rotateActivePhoto({ step: 90 })} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-1 text-gray-300 hover:text-white" aria-label="Rotate card image 90° right" title="Rotate 90° clockwise">↻ 90°</button>
-                                            {photoAngle !== 0 && (
-                                                <button type="button" onClick={() => rotateActivePhoto('reset')} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-1 text-gray-300 hover:text-white" title="Back to the uploaded orientation (0°)">Reset</button>
-                                            )}
-                                        </span>
+                                        <RotateControls variant="mapper" testId="mapper-rotate-controls" noun={`${activeSide} card image`}
+                                            angleH={degreesToHundredths(photoAngle)} onRotate={rotateActivePhoto} />
                                     </>
                                 ) : (
                                     <span className="text-gray-500">Add a {activeSide} photo in the centering tool to use it as the background here. Photos are not saved.</span>
