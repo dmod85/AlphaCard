@@ -1,239 +1,329 @@
 /**
- * Rotating a pre-grade photo by quarter turns, with every coordinate system that sits on top of it.
+ * Rotating a pre-grade photo by any angle, with every coordinate system that sits on top of it.
  * Pure math, no DOM, so it can be unit tested.
  *
- * Approach: the photo's pixels are rotated on a canvas into a new image, and the guides, snap
- * candidates, detection confidence, flaw pins and AI boxes are re-mapped with the same transform.
- * Everything downstream (centering tool view, loupe, flaw-mapper photo background, example crops,
- * the image sent to Process) keeps using plain image pixels / card-relative 0..1 coordinates, so
- * nothing has to know about rotation and nothing can drift out of line.
+ * Approach: the photo is always re-rendered from the ORIGINAL upload at the cumulative angle (never
+ * rotated again from an already-rotated copy). The canvas is expanded to the rotated bounding box and
+ * the blank corners are filled with the photo's own border colour, so there is no stretching and no
+ * new edge for card detection to latch onto. The detection grayscale buffer is sampled from the
+ * original buffer with the same transform. Guides, flaw pins, AI boxes and corner grades are then
+ * re-mapped with that same transform, so everything downstream keeps using plain image pixels or
+ * card-relative coordinates and nothing has to know about rotation.
  *
- * Coordinates: image pixels, origin top-left, x right, y down. A quarter turn "cw" is clockwise.
+ * Coordinates: image pixels, origin top-left, x right, y down. A positive angle is clockwise on screen.
  */
-import type { Candidate, Detection, Guides, Side } from './centering-detect';
-import type { CornerKey, CornerState, EdgeKey, EdgeState, Flaw, Side as CardSide } from './pre-grade';
-import { detectZoneFromCoords } from './pre-grade';
-import type { AiBox, AiFlaw } from './pre-grade-ai';
+import type { Guides, Side } from './centering-detect';
+import type { CornerKey, CornerState, Flaw, Side as CardSide } from './pre-grade';
+import type { AiBox, AiFlaw, Rect4 } from './pre-grade-ai';
 
-/** Clockwise quarter turns from the uploaded orientation: 0, 1 (90°), 2 (180°), 3 (270°). */
-export type QuarterTurns = 0 | 1 | 2 | 3;
-export type TurnDirection = 'cw' | 'ccw';
+/** Largest canvas we render (iOS Safari caps a canvas at about 16.7 million pixels). */
+export const MAX_ROTATED_PIXELS = 16_000_000;
+/** Detection runs on a copy with the long side at most this many pixels (matches the centering tool). */
+export const DETECT_LONG_SIDE = 1000;
 
-export function addTurns(turns: QuarterTurns, dir: TurnDirection): QuarterTurns {
-    return (((turns + (dir === 'cw' ? 1 : 3)) % 4) as QuarterTurns);
+/** An angle change request: relative degrees, or back to the uploaded orientation. */
+export type RotateAction = { step: number } | 'reset';
+
+/** Wrap any angle (degrees) into (-180, 180]. Fractions are kept. */
+export function normalizeAngle(deg: number): number {
+    if (!Number.isFinite(deg)) return 0;
+    let a = deg % 360;
+    if (a > 180) a -= 360;
+    if (a <= -180) a += 360;
+    return a === 0 ? 0 : a; // no negative zero
 }
 
-export function turnsDegrees(turns: QuarterTurns): number {
-    return turns * 90;
+/** "+3°", "-3°", "0°". */
+export function formatAngle(deg: number): string {
+    const a = Math.round(normalizeAngle(deg) * 10) / 10;
+    return a > 0 ? `+${a}°` : `${a}°`;
 }
 
-/** Size of the image after `turns` clockwise quarter turns. */
-export function rotatedSize(W: number, H: number, turns: QuarterTurns): { W: number; H: number } {
-    return turns % 2 === 1 ? { W: H, H: W } : { W, H };
+/** Which quarter turn the card's corner labels follow: the nearest multiple of 90° (0..3). */
+export function quarterIndex(deg: number): 0 | 1 | 2 | 3 {
+    return ((((Math.round(normalizeAngle(deg) / 90) % 4) + 4) % 4) as 0 | 1 | 2 | 3);
 }
 
-/**
- * Where a point (x, y) of a W x H image lands after `turns` clockwise quarter turns.
- * One clockwise turn: (x, y) -> (H - y, x) in an H x W image.
- */
-export function rotatePoint(x: number, y: number, W: number, H: number, turns: QuarterTurns): { x: number; y: number } {
-    switch (turns) {
-        case 1: return { x: H - y, y: x };
-        case 2: return { x: W - x, y: H - y };
-        case 3: return { x: y, y: W - x };
-        default: return { x, y };
-    }
+/** Quarter turns the corner labels move when the angle goes from `from` to `to` (path independent). */
+export function quarterDelta(from: number, to: number): 0 | 1 | 2 | 3 {
+    return ((quarterIndex(to) - quarterIndex(from) + 4) % 4) as 0 | 1 | 2 | 3;
 }
 
-/** Which side of the rotated image an original side ends up on. */
-export function rotateSide(side: Side, turns: QuarterTurns): Side {
-    // cw: left -> top -> right -> bottom -> left
-    const cw: Record<Side, Side> = { l: 't', t: 'r', r: 'b', b: 'l' };
+// ---- the transform ------------------------------------------------------------------------------
+
+/** Original (W0 x H0) -> rotated canvas (W x H): p' = c' + scale * R(angle) * (p - c). */
+export interface Xform {
+    W0: number;
+    H0: number;
+    /** Normalized angle in degrees, positive clockwise. */
+    angle: number;
+    cos: number;
+    sin: number;
+    /** Uniform scale (1 unless the rotated canvas would exceed the pixel cap). */
+    scale: number;
+    W: number;
+    H: number;
+}
+
+function exactTrig(angle: number): { cos: number; sin: number } {
+    // Multiples of 90 must be exact, or ceil() on the bounding box drifts by a pixel.
+    if (angle === 0) return { cos: 1, sin: 0 };
+    if (angle === 90) return { cos: 0, sin: 1 };
+    if (angle === 180) return { cos: -1, sin: 0 };
+    if (angle === -90) return { cos: 0, sin: -1 };
+    const r = (angle * Math.PI) / 180;
+    return { cos: Math.cos(r), sin: Math.sin(r) };
+}
+
+export function makeXform(W0: number, H0: number, angleDeg: number, maxPixels = MAX_ROTATED_PIXELS): Xform {
+    const angle = normalizeAngle(angleDeg);
+    const { cos, sin } = exactTrig(angle);
+    const bw = Math.abs(W0 * cos) + Math.abs(H0 * sin);
+    const bh = Math.abs(W0 * sin) + Math.abs(H0 * cos);
+    // The untouched original is never resampled; any other angle may be scaled down to fit the cap.
+    const scale = angle === 0 ? 1 : Math.min(1, Math.sqrt(maxPixels / (bw * bh)));
+    const W = Math.max(1, Math.ceil(bw * scale - 1e-6));
+    const H = Math.max(1, Math.ceil(bh * scale - 1e-6));
+    return { W0, H0, angle, cos, sin, scale, W, H };
+}
+
+/** Original image point -> rotated canvas point. */
+export function xformPoint(t: Xform, x: number, y: number): { x: number; y: number } {
+    const dx = x - t.W0 / 2, dy = y - t.H0 / 2;
+    return {
+        x: t.W / 2 + t.scale * (t.cos * dx - t.sin * dy),
+        y: t.H / 2 + t.scale * (t.sin * dx + t.cos * dy),
+    };
+}
+
+/** Rotated canvas point -> original image point. */
+export function xformInverse(t: Xform, x: number, y: number): { x: number; y: number } {
+    const ex = (x - t.W / 2) / t.scale, ey = (y - t.H / 2) / t.scale;
+    return {
+        x: t.W0 / 2 + (t.cos * ex + t.sin * ey),
+        y: t.H0 / 2 + (-t.sin * ex + t.cos * ey),
+    };
+}
+
+/** A point drawn with transform `from` -> the same physical spot under transform `to` (both from the same original). */
+export function remapImagePoint(from: Xform, to: Xform, x: number, y: number): { x: number; y: number } {
+    const o = xformInverse(from, x, y);
+    return xformPoint(to, o.x, o.y);
+}
+
+// ---- guides -------------------------------------------------------------------------------------
+
+const SIDES: readonly Side[] = ['l', 'r', 't', 'b'];
+const isVert = (s: Side) => s === 'l' || s === 'r';
+const CW_SIDE: Record<Side, Side> = { l: 't', t: 'r', r: 'b', b: 'l' };
+
+/** Which side of the image an original side ends up on after `q` quarter turns. */
+export function rotateSide(side: Side, q: number): Side {
     let s = side;
-    for (let i = 0; i < turns; i++) s = cw[s];
+    for (let i = 0; i < ((q % 4) + 4) % 4; i++) s = CW_SIDE[s];
     return s;
 }
 
 /**
- * Guides after rotation. W, H are the size BEFORE rotating.
- * One cw turn: new top = old left, new right = H - old top, new bottom = old right, new left = H - old bottom.
+ * Guides after the transform changes from `from` to `to`.
+ * A guide line is vertical or horizontal, but a tilted photo has no axis-aligned image of it, so each
+ * guide is carried by the midpoint of its side of the card frame: the line stays through where that
+ * midpoint lands. Exact at multiples of 90° (where sides also swap), and the border widths, and so the
+ * centering ratios, are preserved at any angle because both layers use the same midpoint line.
  */
-export function rotateGuides(g: Guides, W: number, H: number, turns: QuarterTurns): Guides {
-    if (turns === 0) return g;
+export function remapGuides(g: Guides, from: Xform, to: Xform): Guides {
+    const q = quarterDelta(from.angle, to.angle);
+    const cx = (g.outer.l + g.outer.r) / 2;
+    const cy = (g.outer.t + g.outer.b) / 2;
     const out: Guides = { outer: { ...g.outer }, inner: { ...g.inner } };
     for (const layer of ['outer', 'inner'] as const) {
         const src = g[layer];
         const dst = {} as Record<Side, number>;
-        for (const s of ['l', 'r', 't', 'b'] as const) {
-            const target = rotateSide(s, turns);
-            // Position along its axis. Vertical sides (l/r) are x; after an odd turn they become y and keep
-            // their value. Horizontal sides (t/b) are y; after an odd turn they become x, measured from the
-            // other end (H - y for cw, W - y for ccw... handled by the generic point map below).
-            const vertical = s === 'l' || s === 'r';
-            const p = vertical ? rotatePoint(src[s], 0, W, H, turns) : rotatePoint(0, src[s], W, H, turns);
-            const targetVertical = target === 'l' || target === 'r';
-            dst[target] = targetVertical ? p.x : p.y;
+        for (const s of SIDES) {
+            const p = remapImagePoint(from, to, isVert(s) ? src[s] : cx, isVert(s) ? cy : src[s]);
+            const target = rotateSide(s, q);
+            dst[target] = isVert(target) ? p.x : p.y;
         }
         out[layer] = dst;
     }
     return out;
 }
 
-export function rotateCandidates(
-    c: Record<Side, Candidate[]>, W: number, H: number, turns: QuarterTurns,
-): Record<Side, Candidate[]> {
-    const out = {} as Record<Side, Candidate[]>;
-    for (const s of ['l', 'r', 't', 'b'] as const) {
-        const target = rotateSide(s, turns);
-        const vertical = s === 'l' || s === 'r';
-        const targetVertical = target === 'l' || target === 'r';
-        out[target] = c[s].map(q => {
-            const p = vertical ? rotatePoint(q.pos, 0, W, H, turns) : rotatePoint(0, q.pos, W, H, turns);
-            return { pos: targetVertical ? p.x : p.y, strength: q.strength };
-        });
-    }
-    return out;
+/** The guides the user last set, and the photo angle they were set at. Rotation always re-derives from this. */
+export interface GuideBase { angle: number; guides: Guides }
+
+/**
+ * Guides for `angle`, derived from the base in one step (never chained from the previous rotation).
+ * Chaining would lose a little each step (a tilted line has no exact vertical twin), so going 0° -> 5° -> Reset
+ * would not come back; deriving from the base makes Reset, and any return to the base angle, exact.
+ */
+export function guidesFromBase(base: GuideBase, W0: number, H0: number, angle: number): Guides {
+    return remapGuides(base.guides, makeXform(W0, H0, base.angle), makeXform(W0, H0, angle));
 }
 
-export function rotateDetection(d: Detection, W: number, H: number, turns: QuarterTurns): Detection {
-    if (turns === 0) return d;
-    const sideConfident = {} as Record<Side, boolean>;
-    for (const s of ['l', 'r', 't', 'b'] as const) sideConfident[rotateSide(s, turns)] = d.sideConfident[s];
-    return {
-        ...d,
-        guides: rotateGuides(d.guides, W, H, turns),
-        candidates: rotateCandidates(d.candidates, W, H, turns),
-        sideConfident,
-    };
+export function sameGuides(a: Guides, b: Guides, eps = 1e-6): boolean {
+    for (const layer of ['outer', 'inner'] as const) {
+        for (const side of SIDES) if (Math.abs(a[layer][side] - b[layer][side]) > eps) return false;
+    }
+    return true;
+}
+
+// ---- card-relative things (pins in percent, AI boxes 0..1) -------------------------------------------
+
+/** Pin (percent of the card frame, 0..100) -> the same physical spot in the new frame. null if a frame is unusable. */
+export function remapPin(
+    xPct: number, yPct: number, from: Xform, to: Xform, oldOuter: Rect4 | null, newOuter: Rect4 | null,
+): { x: number; y: number } | null {
+    if (!oldOuter || !newOuter) return null;
+    const ow = oldOuter.r - oldOuter.l, oh = oldOuter.b - oldOuter.t;
+    const nw = newOuter.r - newOuter.l, nh = newOuter.b - newOuter.t;
+    if (!(ow > 0 && oh > 0 && nw > 0 && nh > 0)) return null;
+    const p = remapImagePoint(from, to, oldOuter.l + (xPct / 100) * ow, oldOuter.t + (yPct / 100) * oh);
+    return { x: ((p.x - newOuter.l) / nw) * 100, y: ((p.y - newOuter.t) / nh) * 100 };
 }
 
 /**
- * Rotate a grayscale buffer (row-major, w x h) by `turns` clockwise quarter turns.
- * Returns the new buffer and its size.
+ * AI box (0..1 of the card frame): its centre follows the same physical spot, and it keeps its size in
+ * pixels (width and height swap on an odd number of quarter turns). Keeping the size, instead of
+ * enclosing the tilted box, means 1° steps never make a box grow, and it comes back exactly on Reset.
  */
-export function rotateGray(
-    gray: Float32Array, w: number, h: number, turns: QuarterTurns,
-): { gray: Float32Array; w: number; h: number } {
-    if (turns === 0) return { gray, w, h };
-    const size = rotatedSize(w, h, turns);
-    const out = new Float32Array(gray.length);
-    for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-            // pixel centers: rotatePoint on the continuous coordinate (x + .5, y + .5), then back to index
-            const p = rotatePoint(x + 0.5, y + 0.5, w, h, turns);
-            const nx = Math.min(size.W - 1, Math.max(0, Math.floor(p.x)));
-            const ny = Math.min(size.H - 1, Math.max(0, Math.floor(p.y)));
-            out[ny * size.W + nx] = gray[y * w + x];
-        }
-    }
-    return { gray: out, w: size.W, h: size.H };
+export function remapBox(
+    b: AiBox, from: Xform, to: Xform, oldOuter: Rect4 | null, newOuter: Rect4 | null,
+): AiBox | null {
+    if (!oldOuter || !newOuter) return null;
+    const ow = oldOuter.r - oldOuter.l, oh = oldOuter.b - oldOuter.t;
+    const nw = newOuter.r - newOuter.l, nh = newOuter.b - newOuter.t;
+    const c = remapPin((b.x + b.w / 2) * 100, (b.y + b.h / 2) * 100, from, to, oldOuter, newOuter);
+    if (!c || !(ow > 0 && oh > 0 && nw > 0 && nh > 0)) return null;
+    const swap = quarterDelta(from.angle, to.angle) % 2 === 1;
+    const wPx = (swap ? b.h * oh : b.w * ow), hPx = (swap ? b.w * ow : b.h * oh);
+    const w = wPx / nw, h = hPx / nh;
+    return { x: c.x / 100 - w / 2, y: c.y / 100 - h / 2, w, h };
 }
 
-// ---- card-relative coordinates (0..1 from the card's outer top-left) ----------------------------
-
-/** Card-relative point after `turns` clockwise quarter turns: cw (u, v) -> (1 - v, u). */
-export function rotateCardPoint(u: number, v: number, turns: QuarterTurns): { u: number; v: number } {
-    switch (turns) {
-        case 1: return { u: 1 - v, v: u };
-        case 2: return { u: 1 - u, v: 1 - v };
-        case 3: return { u: v, v: 1 - u };
-        default: return { u, v };
-    }
+export interface RotationEvent {
+    face: CardSide;
+    from: Xform;
+    to: Xform;
+    /** Card frame (outer guides) before and after, in each image's own pixels. */
+    oldOuter: Rect4 | null;
+    newOuter: Rect4 | null;
 }
 
-/** Card-relative box after `turns` clockwise quarter turns. Odd turns swap width and height. */
-export function rotateCardBox(b: AiBox, turns: QuarterTurns): AiBox {
-    if (turns === 0) return b;
-    const a = rotateCardPoint(b.x, b.y, turns);
-    const c = rotateCardPoint(b.x + b.w, b.y + b.h, turns);
-    const x = Math.min(a.u, c.u), y = Math.min(a.v, c.v);
-    return { x, y, w: Math.abs(c.u - a.u), h: Math.abs(c.v - a.v) };
-}
-
-/** Flaw-mapper pins are in percent (0..100). */
-export function rotatePinPct(xPct: number, yPct: number, turns: QuarterTurns): { x: number; y: number } {
-    const p = rotateCardPoint(xPct / 100, yPct / 100, turns);
-    return { x: p.u * 100, y: p.v * 100 };
-}
-
-/** Rotate the pins (and re-detect their zone) of flaws on one card side. Other sides are unchanged. */
-export function rotateFlawsForSide(flaws: readonly Flaw[], side: CardSide, turns: QuarterTurns): Flaw[] {
-    if (turns === 0) return [...flaws];
+/** Move one side's pins to the same physical spots. The saved zone is kept, so no grade changes. */
+export function remapFlawsForSide(flaws: readonly Flaw[], ev: RotationEvent): Flaw[] {
     return flaws.map(f => {
-        if (f.side !== side) return f;
-        const p = rotatePinPct(f.x, f.y, turns);
-        return { ...f, x: p.x, y: p.y, zone: detectZoneFromCoords(side, p.x, p.y) };
+        if (f.side !== ev.face) return f;
+        const p = remapPin(f.x, f.y, ev.from, ev.to, ev.oldOuter, ev.newOuter);
+        return p ? { ...f, x: p.x, y: p.y } : f;
     });
 }
 
-/** Rotate the boxes of AI findings on one card side. */
-export function rotateAiFlawsForSide(flaws: readonly AiFlaw[], side: CardSide, turns: QuarterTurns): AiFlaw[] {
-    if (turns === 0) return [...flaws];
-    return flaws.map(f => (f.side === side ? { ...f, box: rotateCardBox(f.box, turns) } : f));
+export function remapAiFlawsForSide(flaws: readonly AiFlaw[], ev: RotationEvent): AiFlaw[] {
+    return flaws.map(f => {
+        if (f.side !== ev.face) return f;
+        const box = remapBox(f.box, ev.from, ev.to, ev.oldOuter, ev.newOuter);
+        return box ? { ...f, box } : f;
+    });
 }
 
-// ---- corner / edge grades ------------------------------------------------------------------
+// ---- corner grades -------------------------------------------------------------------------------
 
 type CornerPos = 'tl' | 'tr' | 'bl' | 'br';
 const CORNER_CW: Record<CornerPos, CornerPos> = { tl: 'tr', tr: 'br', br: 'bl', bl: 'tl' };
 
-/** Where a corner of the card ends up after rotation (cw: tl -> tr -> br -> bl). */
-export function rotateCornerPos(pos: CornerPos, turns: QuarterTurns): CornerPos {
+/** Where a corner of the card ends up after `q` clockwise quarter turns (tl -> tr -> br -> bl). */
+export function rotateCornerPos(pos: CornerPos, q: number): CornerPos {
     let p = pos;
-    for (let i = 0; i < turns; i++) p = CORNER_CW[p];
+    for (let i = 0; i < ((q % 4) + 4) % 4; i++) p = CORNER_CW[p];
     return p;
 }
 
-const EDGE_CW: Record<EdgeKey, EdgeKey> = { top: 'right', right: 'bottom', bottom: 'left', left: 'top' };
-
-export function rotateEdgeKey(edge: EdgeKey, turns: QuarterTurns): EdgeKey {
-    let e = edge;
-    for (let i = 0; i < turns; i++) e = EDGE_CW[e];
-    return e;
-}
-
-/** Rotate the four corner grades of one card side so each grade stays on the same physical corner. */
+/** Move one side's four corner grades so each grade stays on the same physical corner. */
 export function rotateCornersForSide(
-    corners: Record<CornerKey, CornerState>, side: CardSide, turns: QuarterTurns,
+    corners: Record<CornerKey, CornerState>, side: CardSide, q: number,
 ): Record<CornerKey, CornerState> {
-    if (turns === 0) return corners;
+    if (((q % 4) + 4) % 4 === 0) return corners;
     const prefix = side === 'front' ? 'f' : 'b';
     const out = { ...corners };
     for (const pos of ['tl', 'tr', 'bl', 'br'] as const) {
-        out[`${prefix}_${rotateCornerPos(pos, turns)}` as CornerKey] = corners[`${prefix}_${pos}` as CornerKey];
+        out[`${prefix}_${rotateCornerPos(pos, q)}` as CornerKey] = corners[`${prefix}_${pos}` as CornerKey];
     }
     return out;
 }
 
-/**
- * Edges are one shared set of four for the whole card (not per side), so they are only rotated when
- * both faces have turned the same way. Caller decides; this just does the permutation.
- */
-export function rotateEdges(edges: Record<EdgeKey, EdgeState>, turns: QuarterTurns): Record<EdgeKey, EdgeState> {
-    if (turns === 0) return edges;
-    const out = {} as Record<EdgeKey, EdgeState>;
-    for (const e of ['top', 'bottom', 'left', 'right'] as const) out[rotateEdgeKey(e, turns)] = edges[e];
-    return out;
-}
-
-/** Move "manually edited" marks (corner:f_tl, edge:top) along with the grades they protect. */
-export function rotateManualMarks(
-    manual: ReadonlySet<string>, side: CardSide, turns: QuarterTurns, includeEdges: boolean,
-): Set<string> {
+/** Move "manually edited" marks (corner:f_tl) along with the corner grades they protect. Edge marks stay. */
+export function rotateManualMarks(manual: ReadonlySet<string>, side: CardSide, q: number): Set<string> {
     const out = new Set<string>();
     const prefix = side === 'front' ? 'f' : 'b';
     for (const m of Array.from(manual)) {
         const corner = /^corner:([fb])_(tl|tr|bl|br)$/.exec(m);
         if (corner && corner[1] === prefix) {
-            out.add(`corner:${prefix}_${rotateCornerPos(corner[2] as CornerPos, turns)}`);
-            continue;
+            out.add(`corner:${prefix}_${rotateCornerPos(corner[2] as CornerPos, q)}`);
+        } else {
+            out.add(m);
         }
-        const edge = /^edge:(top|bottom|left|right)$/.exec(m);
-        if (edge && includeEdges) {
-            out.add(`edge:${rotateEdgeKey(edge[1] as EdgeKey, turns)}`);
-            continue;
-        }
-        out.add(m);
     }
     return out;
+}
+
+// ---- fill colour and the detection grayscale buffer ------------------------------------------------
+
+export interface Fill { r: number; g: number; b: number; gray: number }
+
+const median = (v: number[]) => { v.sort((a, b) => a - b); return v[Math.floor(v.length / 2)] ?? 0; };
+
+/**
+ * The photo's own background colour: the median of a thin band along its border (RGBA data, w x h).
+ * Used for the blank corners, so the fill melts into the picture instead of forming a new edge.
+ */
+export function borderFill(rgba: ArrayLike<number>, w: number, h: number): Fill {
+    const band = Math.max(1, Math.round(Math.min(w, h) * 0.02));
+    const rs: number[] = [], gs: number[] = [], bs: number[] = [];
+    for (let y = 0; y < h; y++) {
+        const inY = y < band || y >= h - band;
+        for (let x = 0; x < w; x++) {
+            if (!inY && x >= band && x < w - band) { x = w - band - 1; continue; }
+            const i = (y * w + x) * 4;
+            rs.push(rgba[i]); gs.push(rgba[i + 1]); bs.push(rgba[i + 2]);
+        }
+    }
+    const r = median(rs), g = median(gs), b = median(bs);
+    return { r, g, b, gray: 0.3 * r + 0.59 * g + 0.11 * b };
+}
+
+export function fillCss(f: Fill): string {
+    return `rgb(${Math.round(f.r)}, ${Math.round(f.g)}, ${Math.round(f.b)})`;
+}
+
+export interface GrayBuf { gray: Float32Array; dw: number; dh: number }
+
+/**
+ * The detection buffer for the rotated photo, sampled (bilinear) from the ORIGINAL buffer through the
+ * inverse transform. Outside the original photo it holds the fill's gray value, so the blank corners are
+ * flat background and cannot be mistaken for a card edge. At 0° the original buffer is returned as is.
+ */
+export function rotatedGray(orig: GrayBuf, t: Xform, fillGray: number, longSide = DETECT_LONG_SIDE): GrayBuf {
+    if (t.angle === 0) return orig;
+    const k = Math.min(1, longSide / Math.max(t.W, t.H));
+    const dw = Math.max(1, Math.round(t.W * k)), dh = Math.max(1, Math.round(t.H * k));
+    const out = new Float32Array(dw * dh);
+    const sx = t.W / dw, sy = t.H / dh;          // rotated-canvas pixels per detection pixel
+    const gx = orig.dw / t.W0, gy = orig.dh / t.H0; // original detection pixels per original pixel
+    for (let j = 0; j < dh; j++) {
+        for (let i = 0; i < dw; i++) {
+            const o = xformInverse(t, (i + 0.5) * sx, (j + 0.5) * sy);
+            if (o.x < 0 || o.y < 0 || o.x > t.W0 || o.y > t.H0) { out[j * dw + i] = fillGray; continue; }
+            const fx = o.x * gx - 0.5, fy = o.y * gy - 0.5;
+            const x0 = Math.floor(fx), y0 = Math.floor(fy);
+            const ax = fx - x0, ay = fy - y0;
+            const cx = (v: number) => Math.min(orig.dw - 1, Math.max(0, v));
+            const cyy = (v: number) => Math.min(orig.dh - 1, Math.max(0, v));
+            const p = (x: number, y: number) => orig.gray[cyy(y) * orig.dw + cx(x)];
+            out[j * dw + i] =
+                p(x0, y0) * (1 - ax) * (1 - ay) + p(x0 + 1, y0) * ax * (1 - ay) +
+                p(x0, y0 + 1) * (1 - ax) * ay + p(x0 + 1, y0 + 1) * ax * ay;
+        }
+    }
+    return { gray: out, dw, dh };
 }
