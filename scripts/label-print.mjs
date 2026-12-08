@@ -23,7 +23,7 @@ import { decideLabelRetry, isRetryableLabelError, recordLabelFailure, LABEL_RETR
 // is found by the tracking number in the file name or in the PDF text.
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const STATE_PATH = path.join(repoRoot, 'logs', 'printed-labels.json');
+const STATE_PATH = process.env.LABEL_STATE_PATH?.trim() || path.join(repoRoot, 'logs', 'printed-labels.json');
 const FIT_SCRIPT = path.join(repoRoot, 'scripts', 'fit-shipping-label.py');
 
 function loadEnvLocal() {
@@ -68,6 +68,18 @@ async function fitLabel(src, dest, force) {
     return { ok: result.code === 0, skip: result.code === 2, detail: (result.stdout || result.stderr).trim() };
 }
 
+// One Bluetooth send at a time, process-wide. The inbox scan prints its files
+// one by one, but the reprint queue (printQueuedLabels) and the scan can run at
+// the same moment, and two RFCOMM connections to the Y41BT at once fail with
+// Errno 16 "Device or resource busy" or drop a label. Every label send (BT or
+// lp fallback) waits for the previous one to finish.
+let labelSendChain = Promise.resolve();
+function withLabelPrinterLock(task) {
+    const run = labelSendChain.then(task, task);
+    labelSendChain = run.then(() => {}, () => {});
+    return run;
+}
+
 async function printPdf(filePath) {
     const sumatra = process.env.SUMATRA_PATH;
     const printer = labelPrinterName();
@@ -89,7 +101,8 @@ async function printPdf(filePath) {
     }
 
     // Linux path — async so we can await the bbox detection pass
-    const tsplPath = path.join(os.tmpdir(), `thermal-${Date.now()}.bin`);
+    // Unique per print: two prints in the same millisecond must not share files.
+    const tsplPath = path.join(os.tmpdir(), `thermal-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.bin`);
     const pbmPath = `${tsplPath}.pbm`;
     const btMac = process.env.LABEL_PRINTER_BT_MAC?.trim();
     const btChannel = process.env.LABEL_PRINTER_BT_CHANNEL?.trim() || '1';
@@ -160,7 +173,12 @@ async function printPdf(filePath) {
     }
     fs.writeFileSync(tsplPath, tsplData);
 
-    // --- Send to printer ---
+    // --- Send to printer (one at a time) ---
+    await withLabelPrinterLock(() => sendTsplToPrinter(tsplData, tsplPath, btMac, btChannel));
+}
+
+async function sendTsplToPrinter(tsplData, tsplPath, btMac, btChannel) {
+    const printer = labelPrinterName();
     if (btMac) {
         // Direct Bluetooth socket via Python (no root/dialout needed)
         await new Promise((resolve, reject) => {
@@ -317,13 +335,33 @@ const labelWaiting = new Map();
 /** In-memory BT retry state. A process restart drops this and the next scan re-attempts. */
 const labelRetries = new Map();
 
-export function decideLabelScan({ recordedMtime, size, mtime, pending, hash, printedHashes }) {
+// printedHashes maps a content hash to { at, path } (older state files stored a
+// bare timestamp). A hash only counts as a duplicate when it was printed from a
+// DIFFERENT file that is still in the watched folders (e.g. the same label in
+// the inbox and in Downloads). The same path dropped again, or the same bytes
+// dropped again after the earlier copy was removed, is a deliberate re-drop and
+// prints again (label and slip). Legacy entries (bare timestamps, written
+// before the path was stored) still count as duplicates.
+export function isDuplicateCopy(hash, printedHashes, filePath, pathExists = fs.existsSync, recordedMtime = undefined) {
+    const entry = hash ? printedHashes?.[hash] : undefined;
+    if (!entry) return false;
+    const printedPath = typeof entry === 'object' ? entry.path : undefined;
+    if (!printedPath) {
+        // Legacy entry (bare timestamp). If this same path was recorded before
+        // and its mtime changed, it was dropped again: print it.
+        return typeof recordedMtime !== 'number';
+    }
+    if (printedPath === filePath) return false;
+    return Boolean(pathExists(printedPath));
+}
+
+export function decideLabelScan({ recordedMtime, size, mtime, pending, hash, printedHashes, filePath, pathExists }) {
     if (size === 0) return { type: 'ignore' }; // Ignore 0-byte files (still downloading or corrupt)
     if (recordedMtime === mtime) return { type: 'seen' };
     if (!pending || pending.size !== size || pending.mtime !== mtime) {
         return { type: 'wait', pending: { size, mtime } };
     }
-    if (hash && printedHashes?.[hash]) return { type: 'duplicate' };
+    if (isDuplicateCopy(hash, printedHashes, filePath, pathExists, recordedMtime)) return { type: 'duplicate' };
     return { type: 'print' };
 }
 
@@ -396,6 +434,7 @@ export async function scanNewLabels() {
                 pending,
                 hash,
                 printedHashes,
+                filePath,
             });
             if (decision.type === 'wait') {
                 labelWaiting.set(filePath, decision.pending);
@@ -450,7 +489,7 @@ export async function scanNewLabels() {
                 let doneMtime = mtime;
                 try { doneMtime = fs.statSync(filePath).mtimeMs; } catch { /* keep the mtime we printed */ }
                 state[filePath] = doneMtime;
-                if (hash) printedHashes[hash] = Date.now();
+                if (hash) printedHashes[hash] = { at: Date.now(), path: filePath };
                 console.log(`[label] printed ${path.basename(filePath)} on "${result.printer}"`);
                 // The agent matches the label to its order(s) once, then saves
                 // the reprint copy (saveLabelCopy) and prints the slip.
