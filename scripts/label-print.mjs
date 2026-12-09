@@ -21,6 +21,12 @@ import { decideLabelRetry, isRetryableLabelError, recordLabelFailure, LABEL_RETR
 // into labels\inbox, or into the watch folder (Downloads, or LABEL_WATCH_DIR),
 // and the print agent sends it to the label printer. A matching order number
 // is found by the tracking number in the file name or in the PDF text.
+//
+// Bluetooth pacing (Pi): after each successful Bluetooth send the agent keeps
+// the printer lock for LABEL_BT_GAP_MS (default 8000 ms, 0 disables) so the
+// Y41BT can finish printing before the next label is sent. bt-send.py also
+// half-closes and drains the socket for LABEL_BT_DRAIN_MS (default 1500 ms)
+// before closing it.
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STATE_PATH = process.env.LABEL_STATE_PATH?.trim() || path.join(repoRoot, 'logs', 'printed-labels.json');
@@ -66,6 +72,30 @@ async function fitLabel(src, dest, force) {
     if (force) args.push('--force');
     const result = await run('python', args);
     return { ok: result.code === 0, skip: result.code === 2, detail: (result.stdout || result.stderr).trim() };
+}
+
+// Gap after each Bluetooth send, while the printer lock is still held. The
+// Y41BT can drop a job that arrives while it is still printing the previous
+// one: 3 labels sent back-to-back all logged "sent via BT", but only 2 came
+// out (2026-12-09). LABEL_BT_GAP_MS sets the gap in ms (default 8000, 0 = off).
+export const DEFAULT_LABEL_BT_GAP_MS = 8000;
+
+export function resolveLabelBtGapMs(raw) {
+    if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_LABEL_BT_GAP_MS;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return DEFAULT_LABEL_BT_GAP_MS;
+    return Math.floor(n);
+}
+
+// Clock used for the gap. Tests swap in a fake clock so the gap costs no real time.
+const realLabelBtGapClock = {
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
+let labelBtGapClock = realLabelBtGapClock;
+
+/** Test hook: pass a fake { sleep(ms) } clock, or null to restore the real one. */
+export function setLabelBtGapClockForTests(clock) {
+    labelBtGapClock = clock || realLabelBtGapClock;
 }
 
 // One Bluetooth send at a time, process-wide. The inbox scan prints its files
@@ -192,7 +222,13 @@ async function sendTsplToPrinter(tsplData, tsplPath, btMac, btChannel) {
                 try { fs.unlinkSync(tsplPath); } catch {}
                 if (code === 0) {
                     console.log(`[label] sent ${tsplData.length} bytes via BT to ${btMac}`);
-                    resolve();
+                    const gapMs = resolveLabelBtGapMs(process.env.LABEL_BT_GAP_MS);
+                    if (gapMs > 0) {
+                        console.log(`[label] holding the Bluetooth printer for ${gapMs} ms so it can finish this label`);
+                        labelBtGapClock.sleep(gapMs).then(resolve, resolve);
+                    } else {
+                        resolve();
+                    }
                 } else {
                     reject(new Error(`BT send failed (exit ${code}): ${btErr.trim()}`));
                 }

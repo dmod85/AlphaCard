@@ -228,3 +228,12 @@ Private. Not for distribution.
 Setup: add `ANTHROPIC_API_KEY` to `.env.local` and to the Vercel project's env vars, then `npm install`. Optional `CARD_LISTING_MODEL` overrides the model (default `claude-opus-5-5`; `claude-haiku-5-5` is far cheaper for simple base cards).
 
 The same rules are available as a Claude skill in `.claude/skills/card-listing/SKILL.md`, so you can also drop card photos into Claude chat and get the same output.
+
+## Pi print agent: Bluetooth label pacing
+
+The print agent (`scripts/print-agent.mjs`, pm2 `print-watcher`) sends shipping labels to the Y41BT Bluetooth label printer through `scripts/bt-send.py`. Labels dropped together are sent one at a time, and each send waits for the printer to finish before the next one starts:
+
+- `LABEL_BT_GAP_MS` (default `8000`, `0` disables): after each successful Bluetooth send, the agent keeps the printer lock for this many milliseconds before the next label can be sent. Without this gap, 3 labels dropped together were all logged as "sent via BT" but the printer only printed 2 (2026-12-09). Invalid or negative values fall back to `8000`.
+- `LABEL_BT_DRAIN_MS` (default `1500`, `0` disables): inside `bt-send.py`, after sending, the socket is half-closed for writing (`shutdown(SHUT_WR)`) and held open this long before it is closed, so queued bytes are not cut off.
+
+Set these in the Pi's `.env.local` if the defaults need tuning, then `pm2 restart print-watcher`.
