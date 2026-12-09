@@ -25,7 +25,7 @@ import { decideLabelRetry, isRetryableLabelError, recordLabelFailure, LABEL_RETR
 // Bluetooth pacing (Pi): after each successful Bluetooth send the agent keeps
 // the printer lock for LABEL_BT_GAP_MS (default 8000 ms, 0 disables) so the
 // Y41BT can finish printing before the next label is sent. bt-send.py also
-// half-closes and drains the socket for LABEL_BT_DRAIN_MS (default 1500 ms)
+// half-closes and drains the socket for LABEL_BT_DRAIN_MS (default 2500 ms)
 // before closing it.
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

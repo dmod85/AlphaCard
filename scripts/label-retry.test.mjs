@@ -27,6 +27,21 @@ test('isRetryableLabelError accepts BT timeouts and Errno 16 busy', () => {
   assert.equal(isRetryableLabelError('bluetooth socket: timed out'), true);
 });
 
+test('isRetryableLabelError accepts BT "Host is down" (Errno 112), alone and after connect-attempt lines', () => {
+  const finalOnly = 'BT send failed (exit 1): BT send error: [Errno 112] Host is down';
+  const afterAttempts = `BT send failed (exit 1): BT connect attempt 1/4 failed: [Errno 112] Host is down
+BT connect attempt 2/4 failed: [Errno 112] Host is down
+BT connect attempt 3/4 failed: [Errno 112] Host is down
+BT connect attempt 4/4 failed: [Errno 112] Host is down
+BT send error: [Errno 112] Host is down`;
+  assert.equal(isRetryableLabelError(new Error(finalOnly)), true);
+  assert.equal(isRetryableLabelError(afterAttempts), true);
+  assert.equal(isRetryableLabelError('BT send failed (exit 1): BT send error: [Errno 112]'), true);
+  assert.equal(isRetryableLabelError('bluetooth socket: host is down'), true);
+  // Same rule as EHOSTDOWN: needs BT/bluetooth in the text.
+  assert.equal(isRetryableLabelError('Host is down'), false);
+});
+
 test('isRetryableLabelError rejects hard print errors and empty values', () => {
   assert.equal(isRetryableLabelError('SumatraPDF not found at (SUMATRA_PATH unset)'), false);
   assert.equal(isRetryableLabelError('Ghostscript failed to generate PBM'), false);
