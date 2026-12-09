@@ -18,8 +18,8 @@ export function isRetryableLabelError(reason) {
   const text = String(reason?.message ?? reason ?? '');
   if (!text.trim()) return false;
   if (/Errno 16|Device or resource busy/i.test(text)) return true;
-  if (/\bBT\b/i.test(text) && /timed out|timeout|busy|EHOSTDOWN|ECONNREFUSED|EIO/i.test(text)) return true;
-  if (/bluetooth/i.test(text) && /timed out|timeout|busy|EHOSTDOWN|ECONNREFUSED|EIO/i.test(text)) return true;
+  if (/\bBT\b/i.test(text) && /timed out|timeout|busy|EHOSTDOWN|host is down|errno 112\b|ECONNREFUSED|EIO/i.test(text)) return true;
+  if (/bluetooth/i.test(text) && /timed out|timeout|busy|EHOSTDOWN|host is down|errno 112\b|ECONNREFUSED|EIO/i.test(text)) return true;
   return false;
 }
 
