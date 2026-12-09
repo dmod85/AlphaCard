@@ -9,6 +9,7 @@ import { printAlerts } from './print-alerts.mjs';
 import { extractLabelKeys, resolveLabelMatch, resolveLabelOrders, LABEL_SALES_SCAN_LIMIT } from './label-match.mjs';
 import { buildTsplLabelPayload } from './label-tspl.mjs';
 import { decideLabelRetry, isRetryableLabelError, recordLabelFailure, LABEL_RETRY_MAX_ATTEMPTS } from './label-retry.mjs';
+import { supabaseLookupError, retryTransient } from './supabase-error.mjs';
 
 // Prints a carrier shipping label onto the Bluetooth thermal printer
 // (Y41BT / KNAON, 100mm x 150mm). Packing slips stay on the Canon.
@@ -573,13 +574,13 @@ async function fetchSalesByKeys(client, select, compact) {
     const { orderNumbers, trackings } = extractLabelKeys(compact);
     const extra = [];
     if (orderNumbers.length) {
-        const { data, error } = await client.from('ebay_sales').select(select).in('order_number', orderNumbers);
-        if (error) throw new Error(error.message);
+        const { data, error, status } = await client.from('ebay_sales').select(select).in('order_number', orderNumbers);
+        if (error) throw supabaseLookupError(error, status);
         extra.push(...(data ?? []));
     }
     if (trackings.length) {
-        const { data, error } = await client.from('ebay_sales').select(select).in('tracking_number', trackings);
-        if (error) throw new Error(error.message);
+        const { data, error, status } = await client.from('ebay_sales').select(select).in('tracking_number', trackings);
+        if (error) throw supabaseLookupError(error, status);
         extra.push(...(data ?? []));
     }
     return extra;
@@ -591,12 +592,12 @@ async function matchLabelToOrder(filePath) {
     const compact = `${path.basename(filePath)}\n${await pdfText(filePath)}`.replace(/\s+/g, '').toUpperCase();
     const client = salesClient();
     const select = 'order_number, tracking_number, printed_at, sale_date, ship_to_name, ship_to_street1, ship_to_zip, buyer';
-    const { data, error } = await client
+    const { data, error, status } = await client
         .from('ebay_sales')
         .select(select)
         .order('sale_date', { ascending: false })
         .limit(LABEL_SALES_SCAN_LIMIT);
-    if (error) throw new Error(error.message);
+    if (error) throw supabaseLookupError(error, status);
     const keyed = await fetchSalesByKeys(client, select, compact);
     const seen = new Set();
     const rows = [];
@@ -635,14 +636,16 @@ function syncRecentOrders() {
 
 /** Which order(s) a printed label belongs to. See resolveLabelOrders. */
 export async function ordersForLabel(filePath) {
-    return resolveLabelOrders({
+    // A Cloudflare/Supabase gateway blip (HTML 5xx page) is retried a couple of
+    // times before the slip is given up on and a Discord alert goes out.
+    return retryTransient(() => resolveLabelOrders({
         match: () => matchLabelToOrder(filePath),
         refresh: async () => {
             const synced = await syncRecentOrders();
             console.log(`[label] ${synced}`);
         },
         log: console,
-    });
+    }), { label: `order lookup for ${path.basename(filePath)}` });
 }
 
 /** Keep a copy of a printed label under each order number, for Sales-page label reprints. */
