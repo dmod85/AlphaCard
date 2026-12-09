@@ -234,6 +234,8 @@ The same rules are available as a Claude skill in `.claude/skills/card-listing/S
 The print agent (`scripts/print-agent.mjs`, pm2 `print-watcher`) sends shipping labels to the Y41BT Bluetooth label printer through `scripts/bt-send.py`. Labels dropped together are sent one at a time, and each send waits for the printer to finish before the next one starts:
 
 - `LABEL_BT_GAP_MS` (default `8000`, `0` disables): after each successful Bluetooth send, the agent keeps the printer lock for this many milliseconds before the next label can be sent. Without this gap, 3 labels dropped together were all logged as "sent via BT" but the printer only printed 2 (2026-12-09). Invalid or negative values fall back to `8000`.
-- `LABEL_BT_DRAIN_MS` (default `1500`, `0` disables): inside `bt-send.py`, after sending, the socket is half-closed for writing (`shutdown(SHUT_WR)`) and held open this long before it is closed, so queued bytes are not cut off.
+- `LABEL_BT_DRAIN_MS` (default `2500`, `0` disables): inside `bt-send.py`, after the data is sent, the socket is half-closed for writing (`shutdown(SHUT_WR)`) and held open this long before it is closed, so queued bytes are not cut off. `2500` matches the 2.5 s post-send flush Dusten had on the Pi.
+
+`bt-send.py` also retries the Bluetooth connection up to 4 times (15 s connect timeout each, sleeping 3 s, 6 s, then 9 s between attempts) when connecting fails, for example with Errno 112 Host is down or Errno 110 Timeout. It sends the label in 4 KB chunks, and closes the socket only once. These Python connect retries (about 18 s of sleeps, plus up to 4 x 15 s of connect timeouts) run first. Only if all 4 fail does `bt-send.py` exit 1 and the print agent's own backoff (45 s, 90 s, ...) take over.
 
 Set these in the Pi's `.env.local` if the defaults need tuning, then `pm2 restart print-watcher`.
