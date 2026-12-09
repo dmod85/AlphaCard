@@ -75,6 +75,8 @@ exit 0
     process.env.LABEL_WATCH_DIR = path.join(root, 'downloads');
     process.env.LABEL_STATE_PATH = path.join(root, 'printed-labels.json');
     process.env.LABEL_PRINTER_BT_MAC = '28:D4:1E:54:3B:D7';
+    // No post-send gap in the older tests, so they stay fast on the real clock.
+    process.env.LABEL_BT_GAP_MS = '0';
     // Controllable clock so the 45 s Bluetooth retry backoff can pass instantly.
     const realNow = Date.now;
     let offset = 0;
@@ -101,6 +103,20 @@ function labelName(order) {
 
 function markedPrinted(order) {
     return typeof state()[path.join(inbox, labelName(order))] === 'number';
+}
+
+/**
+ * Fake clock for the post-send Bluetooth gap. Time only moves when the code
+ * sleeps, so the 8 s gap costs no real time. Every wait is logged to `waits`.
+ */
+function fakeGapClock() {
+    let t = 0;
+    const waits = [];
+    return {
+        waits,
+        now: () => t,
+        sleep: async (ms) => { waits.push({ at: t, ms }); t += ms; },
+    };
 }
 
 function assertNoOverlap(log) {
@@ -188,4 +204,38 @@ test('re-dropping an already-printed label by overwriting it in place prints it 
     const again = await scan(3);
     assert.deepEqual(again, [labelName(ORDERS[1])], 'the overwritten label should print again');
     assert.equal(sends().length, 2);
+});
+
+test('3-label batch: after each Bluetooth send the printer gets at least the LABEL_BT_GAP_MS gap (default 8 s), on a fake clock', async () => {
+    resetInbox();
+    await scan(1);
+    dropThree();
+    const clock = fakeGapClock();
+    mod.setLabelBtGapClockForTests(clock);
+    delete process.env.LABEL_BT_GAP_MS; // default
+    try {
+        const printed = await scan(3);
+        assert.equal(printed.length, 3);
+    } finally {
+        process.env.LABEL_BT_GAP_MS = '0';
+        mod.setLabelBtGapClockForTests(null);
+    }
+    assert.equal(sends().length, 3);
+    assert.equal(clock.waits.length, 3, 'one gap after each of the 3 sends');
+    for (const w of clock.waits) assert.equal(w.ms, 8000, 'default gap is 8000 ms');
+    // The 2nd and 3rd sends cannot start until the gap after the previous send is over.
+    for (let i = 1; i < clock.waits.length; i++) {
+        const gapBetween = clock.waits[i].at - clock.waits[i - 1].at;
+        assert.ok(gapBetween >= 8000, `gap between sends ${i} and ${i + 1} was ${gapBetween} ms`);
+    }
+    assertNoOverlap(sends());
+});
+
+test('LABEL_BT_GAP_MS: 0 disables the gap, a custom value is used, junk falls back to 8 s', () => {
+    assert.equal(mod.resolveLabelBtGapMs('0'), 0);
+    assert.equal(mod.resolveLabelBtGapMs('3000'), 3000);
+    assert.equal(mod.resolveLabelBtGapMs(undefined), 8000);
+    assert.equal(mod.resolveLabelBtGapMs(''), 8000);
+    assert.equal(mod.resolveLabelBtGapMs('soon'), 8000);
+    assert.equal(mod.resolveLabelBtGapMs('-5'), 8000);
 });
