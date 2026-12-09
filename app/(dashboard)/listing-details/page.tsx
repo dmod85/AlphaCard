@@ -5,6 +5,19 @@ import { buildTitleFromSpecifics, resolveInsert } from '@/app/lib/title-from-spe
 import { buildEditorSaveSpecifics, getSpecificValue, type EditorSpec } from '@/app/lib/editor-specifics';
 import { EditableGridCell as EditableCell, SPECIFIC_CELL_MAX_WIDTH_CLASS } from '@/app/lib/editable-grid-cell';
 import { LISTING_EDITOR_PRIORITY_COLS } from '@/app/lib/listing-editor-columns';
+import {
+  clearFilterColumn,
+  hasValueFilters,
+  isValueFilterCol,
+  matchesValueFilters,
+  mergeOptionLists,
+  normalizeValueFilters,
+  serializeValueFilters,
+  specValuesFor,
+  toggleFilterValue,
+  type ValueFilters,
+} from '@/app/lib/listing-value-filters';
+import { ValueFilterButton, ValueFilterChips, ValueFilterMenu } from './components/ValueFilterMenu';
 
 type NameValuePair = EditorSpec;
 
@@ -41,6 +54,21 @@ const SPEC_CONCURRENCY = 4;
 const RECENT_COUNT = 100;
 
 type LoadMode = 'recent' | 'all';
+
+// Value filters (column header funnels): wait this long after the last click
+// before asking the server for matches, so ticking several boxes = one query.
+const VALUE_FILTER_DEBOUNCE_MS = 400;
+// Matches are fetched from /api/ebay/listing-details/search this many at a
+// time, up to SEARCH_MAX_PAGES pages (2,000 matches) per filter combination.
+const SEARCH_PAGE_SIZE = 500;
+const SEARCH_MAX_PAGES = 4;
+const FILTER_OPTIONS_STORAGE_KEY = 'listing-details:filter-options:v1';
+
+type SpecificsResult = {
+  itemId: string; specifics: NameValuePair[]; descriptionOk: boolean; titleLocked: boolean; hidden: boolean;
+  watchCount: number | null;
+};
+type ServerMatch = { key: string; ids: Set<string>; total: number; truncated: boolean; rows: SpecificsResult[] };
 
 type SpecificMap = Record<string, NameValuePair[] | 'loading' | 'error'>;
 // Watchers (WatchCount) — fetched alongside specifics but kept in its own
@@ -361,6 +389,54 @@ export default function ListingDetailsPage() {
   // what's new, instead of starting over from an empty grid.
   const loadedIdsRef = useRef<Set<string>>(new Set());
   const specLoadedRef = useRef<Set<string>>(new Set());
+  // Rows loaded by a filter-driven load (skipSpecifics): their specifics are
+  // only fetched when they're actually rendered, or via "Load all details".
+  const indexOnlyIdsRef = useRef<Set<string>>(new Set());
+  // Bumped whenever a load starts from scratch, so the filter search re-applies its rows.
+  const [dataVersion, setDataVersion] = useState(0);
+
+  // ── Store a batch of specifics rows (from /api/ebay/listing-details or the
+  // filter search) in the grid's maps ──────────────────────────────────────
+  const ingestSpecificsResults = useCallback((results: SpecificsResult[]) => {
+    setSpecificMap((prev) => {
+      const next = { ...prev };
+      for (const r of results) next[r.itemId] = r.specifics;
+      return next;
+    });
+    setStatsMap((prev) => {
+      const next = { ...prev };
+      for (const r of results) next[r.itemId] = { watchCount: r.watchCount };
+      return next;
+    });
+    setTitleLockedMap((prev) => {
+      const next = { ...prev };
+      for (const r of results) next[r.itemId] = r.titleLocked;
+      return next;
+    });
+    setHiddenMap((prev) => {
+      const next = { ...prev };
+      for (const r of results) next[r.itemId] = r.hidden;
+      return next;
+    });
+    setDescriptionOkMap((prev) => {
+      const next = { ...prev };
+      for (const r of results) next[r.itemId] = r.descriptionOk;
+      return next;
+    });
+    // Auto-fill Team = N/A for MMA listings that don't already have one
+    setEdits((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const r of results) {
+        if (!isMma(getSpecificValue(r.specifics, 'Sport'))) continue;
+        if (getSpecificValue(r.specifics, 'Team').trim()) continue;
+        if (next[r.itemId]?.Team) continue;
+        next[r.itemId] = { ...(next[r.itemId] || {}), Team: 'N/A' };
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, []);
 
   // ── Fetch a batch of item specifics (server caches these in Supabase) ────
   const fetchSpecifics = useCallback(async (itemIds: string[], gen: number) => {
@@ -382,52 +458,12 @@ export default function ListingDetailsPage() {
       const data = await res.json();
       if (!res.ok || data.error) throw new Error(data.error || 'Failed');
       if (gen !== loadGenRef.current) return; // superseded by a newer load — drop the result
-      const results = data.results as {
-        itemId: string; specifics: NameValuePair[]; descriptionOk: boolean; titleLocked: boolean; hidden: boolean;
-        watchCount: number | null;
-      }[];
-      for (const r of results) specLoadedRef.current.add(r.itemId);
-      setSpecificMap((prev) => {
-        const next = { ...prev };
-        for (const r of results) {
-          next[r.itemId] = r.specifics;
-          fetchingRef.current.delete(r.itemId);
-        }
-        return next;
-      });
-      setStatsMap((prev) => {
-        const next = { ...prev };
-        for (const r of results) next[r.itemId] = { watchCount: r.watchCount };
-        return next;
-      });
-      setTitleLockedMap((prev) => {
-        const next = { ...prev };
-        for (const r of results) next[r.itemId] = r.titleLocked;
-        return next;
-      });
-      setHiddenMap((prev) => {
-        const next = { ...prev };
-        for (const r of results) next[r.itemId] = r.hidden;
-        return next;
-      });
-      setDescriptionOkMap((prev) => {
-        const next = { ...prev };
-        for (const r of results) next[r.itemId] = r.descriptionOk;
-        return next;
-      });
-      // Auto-fill Team = N/A for MMA listings that don't already have one
-      setEdits((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const r of results) {
-          if (!isMma(getSpecificValue(r.specifics, 'Sport'))) continue;
-          if (getSpecificValue(r.specifics, 'Team').trim()) continue;
-          if (next[r.itemId]?.Team) continue;
-          next[r.itemId] = { ...(next[r.itemId] || {}), Team: 'N/A' };
-          changed = true;
-        }
-        return changed ? next : prev;
-      });
+      const results = data.results as SpecificsResult[];
+      for (const r of results) {
+        specLoadedRef.current.add(r.itemId);
+        fetchingRef.current.delete(r.itemId);
+      }
+      ingestSpecificsResults(results);
     } catch {
       if (gen !== loadGenRef.current) return; // superseded — nothing to reconcile
       setSpecificMap((prev) => {
@@ -441,7 +477,7 @@ export default function ListingDetailsPage() {
         return next;
       });
     }
-  }, []);
+  }, [ingestSpecificsResults]);
 
   // Persistent pool of workers that drain specQueueRef as items land in it —
   // started once per load, they keep pulling batches until every page has
@@ -469,7 +505,11 @@ export default function ListingDetailsPage() {
   // mode 'all'    → every active listing, 200 per page.
   // keepExisting  → used by "Load all" after a recent load: keeps the rows,
   //                 specifics, and edits already on screen and appends the rest.
-  const loadEverything = useCallback(async (mode: LoadMode, keepExisting = false) => {
+  // skipSpecifics → used when column value filters are active: pages in every
+  //                 active listing row from eBay (no Supabase reads) but does
+  //                 NOT fetch specifics/watchers for each one — the filter
+  //                 search already returned specifics for the matching rows.
+  const loadEverything = useCallback(async (mode: LoadMode, keepExisting = false, skipSpecifics = false) => {
     const gen = ++loadGenRef.current;
 
     setLoadMode(mode);
@@ -482,11 +522,17 @@ export default function ListingDetailsPage() {
 
     if (keepExisting) {
       // Specifics batches from the previous load that were still in flight
-      // got dropped by the gen bump above — re-queue anything not yet loaded.
+      // got dropped by the gen bump above — re-queue anything not yet loaded
+      // (for a skipSpecifics load, only rows that weren't index-only already).
       specQueueRef.current.push(
-        ...Array.from(loadedIdsRef.current).filter((id) => !specLoadedRef.current.has(id))
+        ...Array.from(loadedIdsRef.current).filter(
+          (id) => !specLoadedRef.current.has(id) && (!skipSpecifics || !indexOnlyIdsRef.current.has(id))
+        )
       );
+      if (!skipSpecifics) indexOnlyIdsRef.current = new Set();
     } else {
+      setDataVersion((v) => v + 1);
+      indexOnlyIdsRef.current = new Set();
       setAllListings([]);
       setSpecificMap({});
       setStatsMap({});
@@ -529,7 +575,8 @@ export default function ListingDetailsPage() {
         // Queue this page's items for specifics immediately — the worker
         // pool above is already running and will pick them up right away,
         // in parallel with fetching the next page.
-        specQueueRef.current.push(...fresh.map((l) => l.itemId));
+        if (skipSpecifics) fresh.forEach((l) => indexOnlyIdsRef.current.add(l.itemId));
+        else specQueueRef.current.push(...fresh.map((l) => l.itemId));
         totalPages = data.totalPages || 1;
         setTotal(data.total || 0);
         setLoading(false); // reveal rows as soon as the first page is in
@@ -548,6 +595,130 @@ export default function ListingDetailsPage() {
   }, [runSpecificsWorkers]);
 
   useEffect(() => { loadEverything('recent'); }, [loadEverything]);
+
+  // ── Column value filters (multi-select per column) ───────────────────────
+  // Values within a column are OR'd, columns are AND'd. Matching runs in
+  // Supabase (/api/ebay/listing-details/search) across every cached listing,
+  // so filtering doesn't need every listing's specifics loaded first.
+  const [valueFilters, setValueFilters] = useState<ValueFilters>({});
+  const [debouncedFilterKey, setDebouncedFilterKey] = useState(serializeValueFilters({}));
+  const [filterMenu, setFilterMenu] = useState<{ col: string; anchor: DOMRect } | null>(null);
+  const [filterOptions, setFilterOptions] = useState<Record<string, string[]> | null>(null);
+  const [filterOptionsLoading, setFilterOptionsLoading] = useState(false);
+  const [filterOptionsError, setFilterOptionsError] = useState<string | null>(null);
+  const [serverMatch, setServerMatch] = useState<ServerMatch | null>(null);
+  const [serverMatchLoading, setServerMatchLoading] = useState(false);
+  const [serverMatchError, setServerMatchError] = useState<string | null>(null);
+  const searchCacheRef = useRef<Map<string, ServerMatch>>(new Map());
+  const loadModeRef = useRef<LoadMode>(loadMode);
+  useEffect(() => { loadModeRef.current = loadMode; }, [loadMode]);
+
+  const activeValueFilters = useMemo(() => normalizeValueFilters(valueFilters), [valueFilters]);
+  const valueFiltersActive = hasValueFilters(activeValueFilters);
+
+  useEffect(() => {
+    const key = serializeValueFilters(valueFilters);
+    const t = setTimeout(() => setDebouncedFilterKey(key), VALUE_FILTER_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [valueFilters]);
+
+  // Option lists: one read-only request the first time any filter opens,
+  // kept for the browser session (sessionStorage) — never re-fetched per open.
+  const ensureFilterOptions = useCallback(async () => {
+    if (filterOptions || filterOptionsLoading) return;
+    try {
+      const stored = sessionStorage.getItem(FILTER_OPTIONS_STORAGE_KEY);
+      if (stored) { setFilterOptions(JSON.parse(stored)); return; }
+    } catch { /* storage unavailable — fall through to the request */ }
+    setFilterOptionsLoading(true);
+    setFilterOptionsError(null);
+    try {
+      const res = await fetch('/api/ebay/listing-details/filter-options');
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || 'Failed to load filter values');
+      setFilterOptions(data.options);
+      try { sessionStorage.setItem(FILTER_OPTIONS_STORAGE_KEY, JSON.stringify(data.options)); } catch { /* ignore */ }
+    } catch (err: any) {
+      setFilterOptionsError(err.message || 'Failed');
+    } finally {
+      setFilterOptionsLoading(false);
+    }
+  }, [filterOptions, filterOptionsLoading]);
+
+  const openFilterMenu = useCallback((col: string, anchor: DOMRect) => {
+    setFilterMenu((cur) => (cur?.col === col ? null : { col, anchor }));
+    ensureFilterOptions();
+  }, [ensureFilterOptions]);
+  const closeFilterMenu = useCallback(() => setFilterMenu(null), []);
+
+  // Matching rows for the (debounced) filters: paged server-side, cached per
+  // filter combination for the session so toggling back costs nothing.
+  useEffect(() => {
+    const filters = normalizeValueFilters(JSON.parse(debouncedFilterKey) as ValueFilters);
+    if (!hasValueFilters(filters)) {
+      setServerMatch(null);
+      setServerMatchError(null);
+      setServerMatchLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const apply = (m: ServerMatch) => {
+      ingestSpecificsResults(m.rows);
+      setServerMatch(m);
+      // Matching rows need their listing row (title, price, photo) from eBay.
+      // Page in every active listing once — eBay calls only, no specifics
+      // fetch per listing — unless a full load already has them.
+      if (loadModeRef.current === 'recent') loadEverything('all', true, true);
+    };
+    const cached = searchCacheRef.current.get(debouncedFilterKey);
+    if (cached) { setServerMatchError(null); apply(cached); return; }
+
+    (async () => {
+      setServerMatchLoading(true);
+      setServerMatchError(null);
+      try {
+        const rows: SpecificsResult[] = [];
+        let total = 0;
+        let page = 1;
+        let hasMore = true;
+        while (hasMore && page <= SEARCH_MAX_PAGES) {
+          const params = new URLSearchParams({ filters: debouncedFilterKey, page: String(page), pageSize: String(SEARCH_PAGE_SIZE) });
+          const res = await fetch(`/api/ebay/listing-details/search?${params}`);
+          const data = await res.json();
+          if (!res.ok || data.error) throw new Error(data.error || 'Search failed');
+          if (cancelled) return;
+          rows.push(...(data.results as SpecificsResult[]));
+          total = data.total;
+          hasMore = data.hasMore;
+          page += 1;
+        }
+        const match: ServerMatch = {
+          key: debouncedFilterKey,
+          ids: new Set(rows.map((r) => r.itemId)),
+          total,
+          truncated: hasMore,
+          rows,
+        };
+        searchCacheRef.current.set(debouncedFilterKey, match);
+        if (!cancelled) apply(match);
+      } catch (err: any) {
+        // Fall back to filtering whatever is already loaded on the client.
+        if (!cancelled) { setServerMatch(null); setServerMatchError(err.message || 'Search failed'); }
+      } finally {
+        if (!cancelled) setServerMatchLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [debouncedFilterKey, dataVersion, ingestSpecificsResults, loadEverything]);
+
+  const toggleValueFilter = useCallback((col: string, value: string) => {
+    setValueFilters((prev) => toggleFilterValue(prev, col, value));
+    setVisibleCount(ROW_BATCH);
+  }, []);
+  const clearValueFilterColumn = useCallback((col: string) => {
+    setValueFilters((prev) => clearFilterColumn(prev, col));
+  }, []);
+  const clearAllValueFilters = useCallback(() => { setValueFilters({}); setFilterMenu(null); }, []);
 
   // ── Bottom sentinel — reveals more already-loaded rows as you scroll ─────
   useEffect(() => {
@@ -1207,6 +1378,20 @@ export default function ListingDetailsPage() {
 
     if (hiddenPanelOpen) return result;
 
+    if (valueFiltersActive) {
+      // Rows with specifics on hand are checked here (so unsaved edits count);
+      // rows whose specifics were never loaded pass only if the server matched them.
+      result = result.filter((l) => {
+        const specs = specificMap[l.itemId];
+        if (!Array.isArray(specs)) return serverMatch?.ids.has(l.itemId) ?? false;
+        return matchesValueFilters((col) => {
+          const edited = edits[l.itemId]?.[col];
+          if (edited === undefined) return specValuesFor(specs, col);
+          return [edited, ...edited.split(',')];
+        }, activeValueFilters);
+      });
+    }
+
     if (activeFilterConditions.length > 0) {
       result = result.filter((l) => evaluateConditions(l, activeFilterConditions, specificMap, edits, statsMap));
     }
@@ -1230,6 +1415,7 @@ export default function ListingDetailsPage() {
     return result;
   }, [
     visibleListings, hiddenListings, hiddenPanelOpen, search, activeFilterConditions, specificMap, edits, statsMap,
+    valueFiltersActive, activeValueFilters, serverMatch,
     titleSyncOpen, titleSyncMismatchIds,
     descSyncOpen, descSyncMismatchIds,
     dupCheckOpen, duplicateItemIds,
@@ -1335,11 +1521,33 @@ export default function ListingDetailsPage() {
     startEdit(visible[newRowIdx].itemId, allCols[newColIdx]);
   };
 
+  // Rows paged in by a filter-driven load (skipSpecifics) fetch their
+  // specifics only once they're actually rendered (e.g. after clearing filters).
+  useEffect(() => {
+    if (indexOnlyIdsRef.current.size === 0) return;
+    const ids = visible
+      .map((l) => l.itemId)
+      .filter((id) => indexOnlyIdsRef.current.has(id) && specificMap[id] === undefined && !fetchingRef.current.has(id));
+    if (ids.length === 0) return;
+    const gen = loadGenRef.current;
+    const batches: string[][] = [];
+    for (let i = 0; i < ids.length; i += SPEC_BATCH) batches.push(ids.slice(i, i + SPEC_BATCH));
+    // All batches start now so each marks its ids in-flight before the next render.
+    batches.forEach((batch) => { fetchSpecifics(batch, gen); });
+  }, [visible, specificMap, fetchSpecifics]);
+
   const specificsLoadedCount = useMemo(
     () => allListings.reduce((n, l) => n + (Array.isArray(specificMap[l.itemId]) ? 1 : 0), 0),
     [allListings, specificMap]
   );
-  const specificsPending = allListings.length > 0 && specificsLoadedCount < allListings.length;
+  // Index-only rows without specifics aren't "pending" — they load on demand.
+  const lazyDetailsCount = useMemo(
+    () => allListings.reduce(
+      (n, l) => n + (indexOnlyIdsRef.current.has(l.itemId) && specificMap[l.itemId] === undefined ? 1 : 0), 0
+    ),
+    [allListings, specificMap]
+  );
+  const specificsPending = allListings.length > 0 && specificsLoadedCount + lazyDetailsCount < allListings.length;
 
   return (
     <div className="h-full bg-gray-950 text-white flex flex-col">
@@ -1359,6 +1567,11 @@ export default function ListingDetailsPage() {
             {sortCol && (
               <span className="ml-2 text-green-400/80">
                 sorted by {sortCol === '__title__' ? 'Title' : sortCol} {sortDir === 'asc' ? '↑' : '↓'}
+              </span>
+            )}
+            {!loading && valueFiltersActive && (
+              <span className="ml-2 text-amber-400/80">
+                filtered by {Object.keys(activeValueFilters).length} column{Object.keys(activeValueFilters).length === 1 ? '' : 's'}
               </span>
             )}
             {!loading && (pagesLoading || specificsPending) && (
@@ -1581,6 +1794,15 @@ export default function ListingDetailsPage() {
         )}
 
         {/* Load all — the page starts with just the most recent listings */}
+        {!loading && loadMode === 'all' && !pagesLoading && lazyDetailsCount > 0 && (
+          <button
+            onClick={() => loadEverything('all', true)}
+            title="Fetch item specifics and watchers for every loaded listing (needed by the Title/Description/Duplicate checks)"
+            className="px-3 py-1.5 bg-sky-700 hover:bg-sky-600 border border-sky-600 text-white text-xs rounded-lg transition"
+          >
+            Load all details ({lazyDetailsCount.toLocaleString()})
+          </button>
+        )}
         {!loading && loadMode === 'recent' && total > allListings.length && (
           <button
             onClick={() => loadEverything('all', true)}
@@ -1593,7 +1815,12 @@ export default function ListingDetailsPage() {
 
         {/* Refresh — reloads in whichever mode (recent / all) is active */}
         <button
-          onClick={() => { setEdits({}); setSubmitResults({}); setSortCol(null); loadEverything(loadMode); }}
+          onClick={() => {
+            setEdits({}); setSubmitResults({}); setSortCol(null);
+            searchCacheRef.current.clear();
+            // After a filter-driven load, stay in that cheaper mode (rows only, details on demand).
+            loadEverything(loadMode, false, loadMode === 'all' && indexOnlyIdsRef.current.size > 0);
+          }}
           className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-300 text-xs rounded-lg transition"
         >
           ↺ Refresh
@@ -1763,6 +1990,44 @@ export default function ListingDetailsPage() {
             ✕
           </button>
         </div>
+      )}
+
+      {/* ── Column value filters: active chips + open dropdown ── */}
+      <ValueFilterChips
+        filters={activeValueFilters}
+        onClearColumn={clearValueFilterColumn}
+        onClearAll={clearAllValueFilters}
+        onEdit={openFilterMenu}
+        status={
+          serverMatchError
+            ? <span className="text-amber-400/80" title={serverMatchError}>Server filter unavailable, so only loaded listings are filtered</span>
+            : serverMatchLoading
+              ? 'Finding matches…'
+              : serverMatch
+                ? `${serverMatch.total.toLocaleString()} cached listing${serverMatch.total === 1 ? '' : 's'} match${serverMatch.truncated ? `, showing the first ${serverMatch.ids.size.toLocaleString()}` : ''}${pagesLoading ? ' · loading listing rows…' : ''}`
+                : null
+        }
+      />
+      {filterMenu && (
+        <ValueFilterMenu
+          key={filterMenu.col}
+          col={filterMenu.col}
+          anchor={filterMenu.anchor}
+          options={mergeOptionLists(
+            filterOptions?.[filterMenu.col],
+            // Values on loaded rows too, so new or just-edited values are pickable.
+            Array.from(new Set(allListings.flatMap((l) => {
+              const specs = specificMap[l.itemId];
+              return Array.isArray(specs) ? specValuesFor(specs, filterMenu.col) : [];
+            })))
+          )}
+          selected={valueFilters[filterMenu.col] ?? []}
+          loading={filterOptionsLoading}
+          error={filterOptionsError}
+          onToggle={(v) => toggleValueFilter(filterMenu.col, v)}
+          onClear={() => clearValueFilterColumn(filterMenu.col)}
+          onClose={closeFilterMenu}
+        />
       )}
 
       {/* ── Advanced Filter Panel ── */}
@@ -2214,15 +2479,23 @@ export default function ListingDetailsPage() {
               </th>
               {/* Specifics headers */}
               {columns.map((col) => (
-                <th key={col} className={`px-3 py-3 text-left text-xs uppercase tracking-widest font-semibold whitespace-nowrap ${SPECIFIC_CELL_MAX_WIDTH_CLASS}`}>
+                <th key={col} className={`px-3 py-3 text-left text-xs uppercase tracking-widest font-semibold whitespace-nowrap ${SPECIFIC_CELL_MAX_WIDTH_CLASS} ${activeValueFilters[col] ? 'bg-amber-500/10' : ''}`}>
                   <div className="flex items-center gap-1 group/hdr">
                     <span
-                      className={`cursor-pointer select-none hover:text-gray-200 transition-colors ${sortCol === col ? 'text-green-400' : 'text-gray-500'}`}
+                      className={`cursor-pointer select-none hover:text-gray-200 transition-colors ${sortCol === col ? 'text-green-400' : activeValueFilters[col] ? 'text-amber-300' : 'text-gray-500'}`}
                       onClick={() => handleSort(col)}
                     >
                       {col}
                       <SortIndicator col={col} sortCol={sortCol} sortDir={sortDir} />
                     </span>
+                    {isValueFilterCol(col) && (
+                      <ValueFilterButton
+                        col={col}
+                        count={activeValueFilters[col]?.length ?? 0}
+                        open={filterMenu?.col === col}
+                        onOpen={(rect) => openFilterMenu(col, rect)}
+                      />
+                    )}
                     <button
                       onClick={(e) => { e.stopPropagation(); openSr(col); }}
                       className={`ml-1 px-1 py-0.5 rounded text-[10px] transition-all select-none ${srCol === col

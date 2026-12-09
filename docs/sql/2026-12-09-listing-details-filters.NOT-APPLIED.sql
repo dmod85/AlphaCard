@@ -1,0 +1,79 @@
+-- =============================================================================
+-- NOT APPLIED / HIGH RISK — needs Dusten's OK before anyone runs it.
+-- Listing Details value filters (PR: feat/listing-details-multiselect-filters)
+--
+-- The code in this PR works WITHOUT any of this. It is kept outside
+-- supabase/migrations on purpose so no tool picks it up automatically.
+-- Each section is independent; run none, one, or all.
+-- =============================================================================
+
+
+-- -----------------------------------------------------------------------------
+-- 1) GIN index for the filter search (JSONB containment)
+-- -----------------------------------------------------------------------------
+-- Why: /api/ebay/listing-details/search filters with
+--   specifics @> '[{"name":"Set","value":"Prizm"}]'  (OR'd per column, AND'd across)
+-- Without an index Postgres reads every row of ebay_item_specifics for each
+-- (debounced) filter change. That table is a few thousand small rows today, so
+-- the scan is cheap and normally served from memory. Add this only if the
+-- Supabase Query Performance page shows the search query reading lots of blocks.
+-- Risk: every upsert of specifics (the Listing Details page refreshes watcher
+-- counts hourly per viewed listing) also has to update the index, which ADDS
+-- write IO — the opposite of what the disk-IO budget wants. CONCURRENTLY avoids
+-- locking the table but can't run inside a transaction block.
+--
+-- CREATE INDEX CONCURRENTLY IF NOT EXISTS ebay_item_specifics_specifics_gin
+--   ON public.ebay_item_specifics USING gin (specifics jsonb_path_ops);
+--
+-- Rollback:
+-- DROP INDEX CONCURRENTLY IF EXISTS public.ebay_item_specifics_specifics_gin;
+
+
+-- -----------------------------------------------------------------------------
+-- 2) True DISTINCT for the filter option lists (RPC)
+-- -----------------------------------------------------------------------------
+-- Why: PostgREST can't SELECT DISTINCT one named entry out of a JSONB array, so
+-- /api/ebay/listing-details/filter-options reads item_id + specifics in
+-- 1000-row pages and dedupes in the route (once per 10 min per server instance,
+-- and once per browser session). This RPC does the same single table read in
+-- Postgres but returns only the distinct (name, value) pairs, so far less data
+-- crosses the wire. It does not reduce the table read itself.
+-- Risk: new function in the public schema; keep it service-role only.
+--
+-- CREATE OR REPLACE FUNCTION public.listing_filter_options(cols text[])
+-- RETURNS TABLE (name text, value text)
+-- LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public AS $$
+--   SELECT DISTINCT e->>'name' AS name, v AS value
+--   FROM ebay_item_specifics s
+--   CROSS JOIN LATERAL jsonb_array_elements(s.specifics) e
+--   CROSS JOIN LATERAL (
+--     SELECT jsonb_array_elements_text(
+--       CASE WHEN jsonb_typeof(e->'values') = 'array' THEN e->'values'
+--            ELSE jsonb_build_array(e->'value') END) AS v
+--   ) vals
+--   WHERE e->>'name' = ANY (cols) AND coalesce(trim(v), '') <> ''
+-- $$;
+-- REVOKE ALL ON FUNCTION public.listing_filter_options(text[]) FROM PUBLIC, anon, authenticated;
+-- GRANT EXECUTE ON FUNCTION public.listing_filter_options(text[]) TO service_role;
+--
+-- Rollback:
+-- DROP FUNCTION IF EXISTS public.listing_filter_options(text[]);
+
+
+-- -----------------------------------------------------------------------------
+-- 3) What full server-side paging + sorting would need (design sketch only)
+-- -----------------------------------------------------------------------------
+-- Today the listing rows themselves (title, price, photo, quantity, start time,
+-- and whether the listing is still active) come from eBay's GetSellerList,
+-- not from Supabase. ebay_item_specifics also keeps rows for ended/sold
+-- listings. So Supabase can say WHICH cached items match, but can't page or
+-- sort the grid on its own. That would need:
+--   a) a table of active listings kept in sync from GetSellerList, e.g.
+--      ebay_active_listings(item_id text primary key, title text, price numeric,
+--        picture_url text, quantity_available int, start_time timestamptz,
+--        last_seen_at timestamptz), rows deleted when a listing ends; and
+--   b) a view (or generated columns) exposing the filter columns as plain text,
+--      e.g. specifics_text(specifics, 'Set') AS set_name, so .in('set_name', [...])
+--      and .order('set_name') work, with btree indexes on the sorted columns.
+-- That is a schema change plus a new sync job writing on a schedule (more
+-- writes against the disk-IO budget), so it's out of scope here.
