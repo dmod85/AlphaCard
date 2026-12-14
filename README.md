@@ -256,3 +256,9 @@ A bulk shipping-label PDF has one label per page (for example a 3-page Pitney Bo
 If a page fails (for example a Bluetooth glitch on page 2 of 3), the job is not reported as printed: the error names the page, and the existing label retry tries again. Pages that were already sent are remembered in memory (by file path, size and mtime), so the retry continues with the failed page and does not print the earlier pages twice. If the retries run out, one Discord alert goes out and the file is marked seen, so the rest of the pages are not printed automatically; re-drop the PDF to print it again (then every page prints). Restarting the agent forgets which pages were sent, so a retry after a restart starts again at page 1.
 
 Test: `node --test scripts/label-multipage.test.mjs` (needs `gs`; it uses a fake `bt-send.py`, no printer).
+
+## Pi print agent: what the label scan logs
+
+The label scan runs every 5 s on the Pi. Where it looks: `labels/inbox` in the repo (or `LABEL_INBOX`) takes any PDF; the watch folder (`~/Downloads`, or `LABEL_WATCH_DIR`) takes only `.pdf` files with "ebay" or "label" in the name. A file must be the same size for two scans in a row before it prints. Syncing a Google Drive folder into one of those folders is set up outside this repo (nothing here talks to Drive).
+
+Every reason the scan skips a file now leaves one line in the pm2 log (once per file, not every 5 s): the folders it watches (at each start), a PDF ignored because of its name, a new file waiting to finish copying, an empty file, and a copy skipped because the same PDF was already printed from another file. No line for a dropped file means the file never reached a watched folder. Check with `pm2 logs print-watcher --lines 200 --nostream | grep '\[label\]'` and `ls -la` on the folders.
