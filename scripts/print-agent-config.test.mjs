@@ -28,8 +28,8 @@ test('queue poll honours a slower override', () => {
   assert.equal(resolveQueuePollMs('90000.9'), 90000);
 });
 
-test('resubscribe backoff starts at 30 s, doubles, and caps at 5 min', () => {
-  assert.deepEqual([1, 2, 3, 4, 5, 6, 50].map(resubscribeDelayMs), [30000, 60000, 120000, 240000, 300000, 300000, 300000]);
+test('resubscribe backoff starts at 30 s and caps at 60 s', () => {
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 50].map(resubscribeDelayMs), [30000, 60000, 60000, 60000, 60000, 60000, 60000]);
 });
 
 test('resubscribe delay is never under 30 s, even for bad attempt numbers', () => {

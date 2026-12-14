@@ -6,7 +6,8 @@ export const DEFAULT_QUEUE_POLL_MS = 60_000;
 
 /** Never try to rejoin the realtime channel sooner than this after an error. */
 export const MIN_RESUBSCRIBE_MS = 30_000;
-export const MAX_RESUBSCRIBE_MS = 5 * 60_000;
+/** Cap on the rejoin backoff. It was 5 min, which left the agent deaf for minutes after the network returned. */
+export const MAX_RESUBSCRIBE_MS = 60_000;
 
 /**
  * Resolve the queue poll interval. `raw` is the PRINT_QUEUE_POLL_MS env value.
@@ -22,7 +23,7 @@ export function resolveQueuePollMs(raw) {
 
 /**
  * Delay before the Nth consecutive resubscribe attempt (attempt starts at 1):
- * 30 s, 60 s, 120 s, 240 s, then capped at 5 min. Never below 30 s.
+ * 30 s, then 60 s for every later attempt (capped at 60 s). Never below 30 s.
  */
 export function resubscribeDelayMs(attempt) {
   const a = Number.isFinite(attempt) && attempt >= 1 ? Math.floor(attempt) : 1;

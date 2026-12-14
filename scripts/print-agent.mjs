@@ -9,7 +9,9 @@ import { describeSlipPdf, formatSlipPdfInfo } from './slip-pdf-info.mjs';
 import { createClient } from '@supabase/supabase-js';
 import { ordersForLabel, saveLabelCopy, scanNewLabels } from './label-print.mjs';
 import { planSlipForLabel, wasPrintedWithin, SLIP_DEDUPE_MS } from './label-match.mjs';
-import { resolveQueuePollMs, resubscribeDelayMs, isChannelFailure } from './print-agent-config.mjs';
+import { resolveQueuePollMs } from './print-agent-config.mjs';
+import { createPollHealth, createRealtimeLink, resolvePollExitAfterMs } from './print-agent-recovery.mjs';
+import { describeSupabaseError } from './supabase-error.mjs';
 import { printAlerts } from './print-alerts.mjs';
 import { isMissingLabelPdf } from './print-watchdog.mjs';
 
@@ -82,7 +84,12 @@ for (const [name, val] of Object.entries(requiredEnvVars)) {
   }
 }
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+// The client can be rebuilt after a network drop (see print-agent-recovery.mjs), so every function reads
+// `supabase` at call time instead of capturing it.
+function makeSupabase() {
+  return createClient(SUPABASE_URL, SUPABASE_KEY);
+}
+let supabase = makeSupabase();
 
 const lock = net.createServer();
 await new Promise((resolve, reject) => {
@@ -206,63 +213,37 @@ async function catchUpPending() {
   }
 }
 
-let realtimeChannel = null;
-let resubscribeTimer = null;
-let resubscribeAttempts = 0;
-let realtimeWasDown = false;
-
-function scheduleResubscribe(reason) {
-  if (resubscribeTimer) return; // one pending rejoin at a time
-  resubscribeAttempts += 1;
-  const delay = resubscribeDelayMs(resubscribeAttempts);
-  console.log(`[print-agent] realtime ${reason}; resubscribing in ${Math.round(delay / 1000)}s (attempt ${resubscribeAttempts})`);
-  resubscribeTimer = setTimeout(() => {
-    resubscribeTimer = null;
-    subscribe();
-  }, delay);
-}
-
-function subscribe() {
-  // Drop any previous channel first so we never hold two subscriptions.
-  if (realtimeChannel) {
-    const old = realtimeChannel;
-    realtimeChannel = null; // CLOSED from this teardown must not trigger another rejoin
-    supabase.removeChannel(old).catch(() => {});
+function onPackingSlipUpdate(payload) {
+  const row = payload.new;
+  if (row.packing_slip_url && !row.printed_at) {
+    printAlerts.expect('slip', row.order_number, { expectedAt: row.packing_slip_generated_at, detail: shortTitle(row.item_title) });
+    printOrder(row.order_number);
   }
-  const channel = supabase
-    .channel('packing-slip-print')
-    .on(
-      'postgres_changes',
-      { event: 'UPDATE', schema: 'public', table: 'ebay_sales' },
-      (payload) => {
-        const row = payload.new;
-        if (row.packing_slip_url && !row.printed_at) {
-          printAlerts.expect('slip', row.order_number, { expectedAt: row.packing_slip_generated_at, detail: shortTitle(row.item_title) });
-          printOrder(row.order_number);
-        }
-      }
-    )
-    .subscribe((status) => {
-      console.log(`[print-agent] realtime status: ${status}`);
-      if (channel !== realtimeChannel) return; // stale channel
-      if (status === 'SUBSCRIBED') {
-        resubscribeAttempts = 0;
-        printAlerts.done('realtime', 'channel');
-        if (realtimeWasDown) {
-          realtimeWasDown = false;
-          // Slips generated while the channel was down never arrived as events; pick them up now.
-          catchUpPending().catch((err) => console.error('[print-agent] catch-up after rejoin:', err.message || err));
-        }
-      } else if (isChannelFailure(status)) {
-        realtimeWasDown = true;
-        printAlerts.expect('realtime', 'channel');
-        printAlerts.note('realtime', 'channel', `realtime status ${status}`);
-        scheduleResubscribe(status);
-      }
-    });
-  realtimeChannel = channel;
-  return channel;
 }
+
+// Owns the Supabase client and the realtime channel. On a failure it rejoins after 30 s, then every 60 s,
+// closing the dead channel and, from the second attempt on, replacing the whole client.
+const realtimeLink = createRealtimeLink({
+  client: supabase,
+  makeClient: makeSupabase,
+  onClientChange: (client) => { supabase = client; },
+  join: (client, onStatus) =>
+    client
+      .channel('packing-slip-print')
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'ebay_sales' }, onPackingSlipUpdate)
+      .subscribe(onStatus),
+  onSubscribed: ({ rejoined }) => {
+    printAlerts.done('realtime', 'channel');
+    if (rejoined) {
+      // Slips generated while the channel was down never arrived as events; pick them up now.
+      catchUpPending().catch((err) => console.error('[print-agent] catch-up after rejoin:', err.message || err));
+    }
+  },
+  onFailure: (status) => {
+    printAlerts.expect('realtime', 'channel');
+    printAlerts.note('realtime', 'channel', `realtime status ${status}`);
+  },
+});
 
 async function printSlipFromSite(orderNumber) {
   // Try to use the already-generated PDF from the cloud to ensure re-prints are identical
@@ -364,7 +345,7 @@ slipSite.listen(47622, '127.0.0.1', () => {
 
 console.log(`[print-agent] starting — packing slips on "${PRINTER_NAME}", shipping labels on "${process.env.LABEL_PRINTER_NAME || 'Y41BT Label'}"`);
 await catchUpPending();
-subscribe();
+realtimeLink.start();
 async function printedRecently(orderNumber) {
   const { data, error } = await supabase
     .from('ebay_sales')
@@ -565,20 +546,49 @@ setInterval(() => {
 // subscription on that table). One cheap query covers both topics; the queue
 // handlers (with their in-flight guards) only run when a row is waiting.
 const QUEUE_POLL_MS = resolveQueuePollMs(process.env.PRINT_QUEUE_POLL_MS);
+const POLL_EXIT_AFTER_MS = resolvePollExitAfterMs(process.env.PRINT_POLL_EXIT_AFTER_MS);
+const pollHealth = createPollHealth({ exitAfterMs: POLL_EXIT_AFTER_MS });
 let queuePollBusy = false;
+
+// A failed poll (Supabase error or a thrown fetch failure) is counted. After 2 in a row the Supabase client is
+// rebuilt; if polls fail continuously for POLL_EXIT_AFTER_MS the agent exits 1 so pm2 restarts it.
+function queuePollFailed(error) {
+  const verdict = pollHealth.recordFailure();
+  console.error(`[print-agent] queue poll: ${describeSupabaseError(error)} (failing ${verdict.failures}x, ${Math.round(verdict.downMs / 1000)}s)`);
+  if (verdict.failures === 1 && error?.details) console.error(`[print-agent] queue poll detail: ${String(error.details).split('\n').slice(0, 2).join(' | ').slice(0, 300)}`);
+  if (verdict.exit) {
+    if (printing.size > 0) {
+      console.error('[print-agent] queue poll still failing; waiting for the print in progress before exiting');
+    } else {
+      console.error(`[print-agent] queue poll has failed for ${Math.round(verdict.downMs / 60000)} min; exiting so pm2 restarts the agent`);
+      process.exit(1);
+    }
+  }
+  if (verdict.recreateClient) realtimeLink.recreateClient(`queue poll failing (${verdict.failures}x)`);
+}
+
 async function pollQueues() {
   if (queuePollBusy) return;
   queuePollBusy = true;
   try {
-    const { data, error } = await supabase
-      .from('ebay_webhook_events')
-      .select('topic')
-      .in('topic', ['PACKING_SLIP_PRINT', 'SHIPPING_LABEL_PRINT'])
-      .limit(20);
-    if (error) {
-      console.error('[print-agent] queue poll:', error.message);
+    let data;
+    try {
+      const res = await supabase
+        .from('ebay_webhook_events')
+        .select('topic')
+        .in('topic', ['PACKING_SLIP_PRINT', 'SHIPPING_LABEL_PRINT'])
+        .limit(20);
+      if (res.error) {
+        queuePollFailed(res.error);
+        return;
+      }
+      data = res.data;
+    } catch (err) {
+      queuePollFailed(err);
       return;
     }
+    const { recoveredAfter } = pollHealth.recordSuccess();
+    if (recoveredAfter > 0) console.log(`[print-agent] queue poll recovered after ${recoveredAfter} failed poll(s)`);
     const topics = new Set((data ?? []).map((row) => row.topic));
     if (topics.has('PACKING_SLIP_PRINT')) {
       printQueuedSlips().catch((err) => console.error('[print-agent] slip queue:', err.message || err));
