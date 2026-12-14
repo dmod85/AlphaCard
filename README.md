@@ -239,3 +239,12 @@ The print agent (`scripts/print-agent.mjs`, pm2 `print-watcher`) sends shipping 
 `bt-send.py` also retries the Bluetooth connection up to 4 times (15 s connect timeout each, sleeping 3 s, 6 s, then 9 s between attempts) when connecting fails, for example with Errno 112 Host is down or Errno 110 Timeout. It sends the label in 4 KB chunks, and closes the socket only once. These Python connect retries (about 18 s of sleeps, plus up to 4 x 15 s of connect timeouts) run first. Only if all 4 fail does `bt-send.py` exit 1 and the print agent's own backoff (45 s, 90 s, ...) take over.
 
 Set these in the Pi's `.env.local` if the defaults need tuning, then `pm2 restart print-watcher`.
+
+## Pi print agent: recovering after a network drop
+
+If the Pi loses Wi-Fi, the print agent now recovers by itself; `pm2 restart print-watcher` is no longer needed (2026-12-14: after a Wi-Fi drop the queue poll kept logging `TypeError: fetch failed` and realtime stayed on a 300 s `TIMED_OUT` retry until a manual restart).
+
+- Realtime rejoin waits 30 s, then 60 s (never longer). Each rejoin closes the dead channel and its socket first; from the second attempt on the whole Supabase client is replaced. One channel at a time, and printing still claims each order in the database (`printed_at`), so a rebuilt client cannot print a slip twice.
+- The queue poll counts consecutive failures. Every 2nd failure rebuilds the Supabase client and rejoins realtime. The log shows `queue poll: ... (failing Nx, Ns)`, then `queue poll recovered after N failed poll(s)`.
+- Safety net: if the poll fails continuously for `PRINT_POLL_EXIT_AFTER_MS` (default `600000` = 10 min, minimum 2 min, `0` turns it off) the agent exits with code 1 and pm2 restarts it (pm2's default `autorestart` covers any non-zero exit; there is no ecosystem file in this repo). It waits for a print in progress before exiting.
+- Check it locally without Supabase or a printer: `node scripts/print-agent-outage-sim.mjs` (outage then recovery) and `node scripts/print-agent-outage-sim.mjs --exit-scenario` (never recovers, expects exit 1). Unit tests: `node --test scripts/print-agent-recovery.test.mjs`.
