@@ -328,6 +328,15 @@ function isPdfMagic(filePath) {
     }
 }
 
+// Why the scan skipped a file is logged once per file, so a quiet pm2 log never hides a dropped label.
+const loggedScanNotes = new Set();
+function logScanNoteOnce(key, message) {
+    if (loggedScanNotes.has(key)) return;
+    loggedScanNotes.add(key);
+    console.log(message);
+}
+let watchFoldersAnnounced = false;
+
 function listPdfs(dir, requireFilter = false) {
     if (!fs.existsSync(dir)) return [];
     return fs
@@ -337,7 +346,11 @@ function listPdfs(dir, requireFilter = false) {
             if (/packing[-_ ]?slip/i.test(name)) return false;
             if (requireFilter) {
                 // Downloads folder: must be a .pdf with ebay/label in the name
-                return lower.endsWith('.pdf') && (lower.includes('ebay') || lower.includes('label'));
+                const wanted = lower.endsWith('.pdf') && (lower.includes('ebay') || lower.includes('label'));
+                if (!wanted && lower.endsWith('.pdf')) {
+                    logScanNoteOnce(`ignored:${path.join(dir, name)}`, `[label] ignored ${name} in ${dir}: the file name needs "ebay" or "label" in it (rename it, or drop it in ${inboxDir()})`);
+                }
+                return wanted;
             }
             // Inbox folder: accept .pdf files OR any extensionless file that is actually a PDF
             if (lower.endsWith('.pdf')) return true;
@@ -475,6 +488,10 @@ export async function scanNewLabels() {
         state.__printedHashes = printedHashes;
         const files = watchedPdfs();
         const printedFiles = [];
+        if (!watchFoldersAnnounced && !firstRun) {
+            watchFoldersAnnounced = true;
+            console.log(`[label] watching ${downloadsDir()} and ${inboxDir()} for shipping labels → "${labelPrinterName()}" (${files.length} PDF(s) there now; new or changed ones print)`);
+        }
         for (const filePath of files) {
             let mtime = 0;
             let size = 0;
@@ -526,18 +543,24 @@ export async function scanNewLabels() {
                 filePath,
             });
             if (decision.type === 'wait') {
+                logScanNoteOnce(`wait:${filePath}:${mtime}:${size}`, `[label] ${path.basename(filePath)}: new file seen, waiting for it to finish copying before printing`);
                 labelWaiting.set(filePath, decision.pending);
                 printAlerts.expect('label', path.basename(filePath), { detail: 'new label file' });
                 continue;
             }
             labelWaiting.delete(filePath);
-            if (decision.type === 'ignore') continue;
+            if (decision.type === 'ignore') {
+                logScanNoteOnce(`empty:${filePath}:${mtime}`, `[label] ${path.basename(filePath)}: file is empty (0 bytes), ignored until it has content`);
+                continue;
+            }
             if (decision.type === 'seen') {
                 printAlerts.done('label', path.basename(filePath));
                 labelRetries.delete(filePath);
                 continue;
             }
             if (decision.type === 'duplicate') {
+                const earlier = printedHashes[hash];
+                console.log(`[label] ${path.basename(filePath)}: skipped, identical to a label already printed${earlier?.path ? ` from ${earlier.path}` : ''}. To print it again, remove the earlier copy and drop this file again, or run: npm run print-label -- "${filePath}"`);
                 state[filePath] = mtime;
                 printAlerts.done('label', path.basename(filePath)); // same PDF already printed
                 labelRetries.delete(filePath);
