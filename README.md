@@ -248,3 +248,11 @@ If the Pi loses Wi-Fi, the print agent now recovers by itself; `pm2 restart prin
 - The queue poll counts consecutive failures. Every 2nd failure rebuilds the Supabase client and rejoins realtime. The log shows `queue poll: ... (failing Nx, Ns)`, then `queue poll recovered after N failed poll(s)`.
 - Safety net: if the poll fails continuously for `PRINT_POLL_EXIT_AFTER_MS` (default `600000` = 10 min, minimum 2 min, `0` turns it off) the agent exits with code 1 and pm2 restarts it (pm2's default `autorestart` covers any non-zero exit; there is no ecosystem file in this repo). It waits for a print in progress before exiting.
 - Check it locally without Supabase or a printer: `node scripts/print-agent-outage-sim.mjs` (outage then recovery) and `node scripts/print-agent-outage-sim.mjs --exit-scenario` (never recovers, expects exit 1). Unit tests: `node --test scripts/print-agent-recovery.test.mjs`.
+
+## Pi print agent: bulk label PDFs (several labels in one PDF)
+
+A bulk shipping-label PDF has one label per page (for example a 3-page Pitney Bowes PDF, "1 of 3" to "3 of 3"). The Linux/Bluetooth path used to render only page 1 (`gs -dFirstPage=1 -dLastPage=1`), so only the first label printed. Now `scripts/label-print.mjs` counts the pages and renders and sends each page as its own label, in page order, through the same one-at-a-time Bluetooth lock and `LABEL_BT_GAP_MS` gap. A single-page PDF behaves exactly as before (one page count call, page 1 only).
+
+If a page fails (for example a Bluetooth glitch on page 2 of 3), the job is not reported as printed: the error names the page, and the existing label retry tries again. Pages that were already sent are remembered in memory (by file path, size and mtime), so the retry continues with the failed page and does not print the earlier pages twice. If the retries run out, one Discord alert goes out and the file is marked seen, so the rest of the pages are not printed automatically; re-drop the PDF to print it again (then every page prints). Restarting the agent forgets which pages were sent, so a retry after a restart starts again at page 1.
+
+Test: `node --test scripts/label-multipage.test.mjs` (needs `gs`; it uses a fake `bt-send.py`, no printer).

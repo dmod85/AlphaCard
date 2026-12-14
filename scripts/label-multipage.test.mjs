@@ -46,9 +46,10 @@ before(async () => {
     // Fake bt-send.py: saves the payload in send order. FAKE_BT_FAIL_NTH=n makes the n-th send fail (Errno 16).
     fs.writeFileSync(path.join(fakeBin, 'python3'), `#!/usr/bin/env bash
 n=$(( $(cat "$FAKE_BT_COUNT" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE_BT_COUNT"
-cat > "$FAKE_BT_DIR/$(printf '%04d' $n).bin"
+out="$FAKE_BT_DIR/$(printf '%04d' $n)-$RANDOM$RANDOM.bin"
+cat > "$out"
 if [ -n "$FAKE_BT_FAIL_NTH" ] && [ "$n" = "$FAKE_BT_FAIL_NTH" ]; then
-  rm -f "$FAKE_BT_DIR/$(printf '%04d' $n).bin"
+  rm -f "$out"
   echo "BT send error: [Errno 16] Device or resource busy" >&2
   exit 1
 fi

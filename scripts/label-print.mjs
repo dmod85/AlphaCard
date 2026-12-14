@@ -111,6 +111,24 @@ function withLabelPrinterLock(task) {
     return run;
 }
 
+// Bulk label PDFs have one label per page. Each page is rendered on its own and
+// sent as its own label, in page order. A page that was sent is remembered (by
+// path, size and mtime) so a retry after a Bluetooth glitch continues with the
+// next page instead of printing earlier pages twice. In memory only: a restart
+// of the agent forgets it.
+const labelPageProgress = new Map();
+
+/** Number of pages in a PDF (Ghostscript). Falls back to 1 if it cannot be read. */
+async function pdfPageCount(filePath) {
+    const safe = filePath.replace(/\\/g, '/').replace(/[()]/g, (c) => '\\' + c);
+    const result = await run('gs', [
+        '-q', '-dNODISPLAY', '-dNOSAFER', '--permit-file-read=' + filePath,
+        '-c', `(${safe}) (r) file runpdfbegin pdfpagecount = quit`,
+    ]);
+    const n = Number(String(result.stdout).trim().split(/\s+/).pop());
+    return Number.isInteger(n) && n >= 1 ? n : 1;
+}
+
 async function printPdf(filePath) {
     const sumatra = process.env.SUMATRA_PATH;
     const printer = labelPrinterName();
@@ -140,9 +158,43 @@ async function printPdf(filePath) {
 
     // --- Pass 1: detect actual content bounding box ---
     // gs -sDEVICE=bbox writes "%%BoundingBox: x1 y1 x2 y2" to stderr
-    // Only page 1 is a label. A second page used to be appended to the bitmap
-    // (see label-tspl.mjs), so the printer got garbage and printed nothing.
-    const firstPageOnly = ['-dFirstPage=1', '-dLastPage=1'];
+    // One page per render. Rendering every page into one PBM used to append
+    // page 2 (and its PBM header) to the bitmap (see label-tspl.mjs), so the
+    // printer got garbage and printed nothing.
+    await printPdfPages(filePath, tsplPath, pbmPath, btMac, btChannel);
+}
+
+/** Render and send every page of a label PDF, in order, one label per page. */
+async function printPdfPages(filePath, tsplPath, pbmPath, btMac, btChannel) {
+    const pageCount = await pdfPageCount(filePath);
+    let stat = null;
+    try { stat = fs.statSync(filePath); } catch {}
+    const progress = labelPageProgress.get(filePath);
+    let firstPage = 1;
+    if (progress && stat && progress.size === stat.size && progress.mtime === stat.mtimeMs && progress.nextPage <= pageCount) {
+        firstPage = progress.nextPage;
+        console.log(`[label] ${path.basename(filePath)}: resuming at page ${firstPage} of ${pageCount}`);
+    }
+    if (pageCount > 1) console.log(`[label] ${path.basename(filePath)} has ${pageCount} pages; printing each page as its own label`);
+    for (let page = firstPage; page <= pageCount; page++) {
+        try {
+            await printPdfPage(filePath, page, tsplPath, pbmPath, btMac, btChannel);
+        } catch (err) {
+            // Pages before this one are already printed: remember them for the retry.
+            if (stat && page > 1) labelPageProgress.set(filePath, { size: stat.size, mtime: stat.mtimeMs, nextPage: page });
+            if (pageCount > 1) {
+                throw new Error(`page ${page} of ${pageCount} failed (${page - 1} page(s) already sent): ${err.message || err}`);
+            }
+            throw err;
+        }
+        if (pageCount > 1) console.log(`[label] sent page ${page} of ${pageCount} of ${path.basename(filePath)}`);
+        if (stat) labelPageProgress.set(filePath, { size: stat.size, mtime: stat.mtimeMs, nextPage: page + 1 });
+    }
+    labelPageProgress.delete(filePath);
+}
+
+async function printPdfPage(filePath, pageNumber, tsplPath, pbmPath, btMac, btChannel) {
+    const firstPageOnly = [`-dFirstPage=${pageNumber}`, `-dLastPage=${pageNumber}`];
     const bboxResult = await run('gs', [
         '-q', '-dBATCH', '-dNOPAUSE', '-dSAFER', ...firstPageOnly, '-sDEVICE=bbox', filePath
     ]);
