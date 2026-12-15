@@ -38,6 +38,17 @@ test('formatSlipPdfInfo is one greppable log line with a short hash', async () =
   assert.match(line, /^\[print-agent\] slip pdf 25-15502-39647 \(downloaded\): 612x792 pageRotate=0 placement=90deg form=0,0,360,612 bytes=\d+ sha1=[0-9a-f]{8}$/);
 });
 
+test('a multi-page slip says how many pages it sent; a one-page slip line is unchanged', async () => {
+  const one = await slipLikePdf();
+  const two = await PDFDocument.load(one);
+  const [copy] = await two.copyPages(await PDFDocument.load(one), [0]);
+  two.addPage(copy);
+  const twoBytes = await two.save();
+  const line = formatSlipPdfInfo('X', 'local', twoBytes, await describeSlipPdf(twoBytes));
+  assert.match(line, / form=0,0,360,612 pages=2 bytes=/);
+  assert.doesNotMatch(formatSlipPdfInfo('X', 'local', one, await describeSlipPdf(one)), /pages=/);
+});
+
 test('an unreadable PDF is described, not thrown', async () => {
   const info = await describeSlipPdf(Buffer.from('not a pdf'));
   assert.equal(info.error != null, true);

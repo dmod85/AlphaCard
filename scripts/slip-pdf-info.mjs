@@ -68,6 +68,6 @@ export function formatSlipPdfInfo(orderNumber, source, bytes, info) {
   if (info.error) return `[print-agent] slip pdf ${orderNumber} (${source}): unreadable (${info.error}) bytes=${bytes.length} sha1=${sha}`;
   return (
     `[print-agent] slip pdf ${orderNumber} (${source}): ${info.width}x${info.height} pageRotate=${info.pageRotate} ` +
-    `placement=${info.placementDegrees}deg form=${(info.formBox ?? []).join(',')} bytes=${bytes.length} sha1=${sha}`
+    `placement=${info.placementDegrees}deg form=${(info.formBox ?? []).join(',')}${info.pages > 1 ? ` pages=${info.pages}` : ''} bytes=${bytes.length} sha1=${sha}`
   );
 }

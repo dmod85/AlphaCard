@@ -343,14 +343,26 @@ function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): 
   return lines;
 }
 
-/** Draws one order upright, 5.25" wide, on the left of a portrait letter page. */
+// Lowest y (in slip points) a row or total may reach. Anything that would end below this moves to the next page.
+export const SLIP_BOTTOM = 14;
+// Title lines per item. 2 covers a normal eBay title; more are allowed so a long one is not cut off.
+const MAX_TITLE_LINES = 4;
+
+/**
+ * Draws one order upright, 5.25" wide, on the left of a portrait letter page.
+ * When the items and totals do not fit on one 5 x 8.5 page the slip continues on
+ * extra pages (store name, order number and the ITEM header repeat, and every page
+ * gets "Page X of Y"). A slip that fits stays on one page and is drawn as before.
+ * Returns every page it drew, in order.
+ */
 async function drawSlip(
-  page: PDFPage,
   pdfDoc: PDFDocument,
   order: PackingSlipOrder,
   font: PDFFont,
   fontBold: PDFFont
-) {
+): Promise<PDFPage[]> {
+  let page = pdfDoc.addPage([SLIP_W, SLIP_H]);
+  const pages: PDFPage[] = [page];
   const gray = rgb(0.45, 0.45, 0.45);
   const black = rgb(0.1, 0.1, 0.1);
   const lightGray = rgb(0.82, 0.82, 0.82);
@@ -511,8 +523,44 @@ async function drawSlip(
   page.drawLine({ start: { x: M, y }, end: { x: pageW - M, y }, thickness: 0.75, color: lightGray });
   y -= 12;
 
+  // Continuation page: store name, order number, rule and the ITEM header again.
+  const startNextPage = () => {
+    page = pdfDoc.addPage([SLIP_W, SLIP_H]);
+    pages.push(page);
+    let cy = SLIP_H - TOP;
+    page.drawText(order.storeName, {
+      x: centerX(fontBold, order.storeName, 13, centerLineX),
+      y: cy - 16,
+      size: 13,
+      font: fontBold,
+      color: black,
+    });
+    cy -= 32;
+    const heading = combinedOrders
+      ? `COMBINED SHIPMENT (${combinedOrders.length} orders) - continued`
+      : `ORDER # ${order.orderNumber} - continued`;
+    page.drawText(heading, { x: M, y: cy, size: 9, font: fontBold, color: black });
+    cy -= 8;
+    page.drawLine({ start: { x: M, y: cy }, end: { x: pageW - M, y: cy }, thickness: 1.25, color: accent });
+    cy -= 18;
+    page.drawText('ITEM', { x: M, y: cy, size: 9, font: fontBold, color: accent });
+    page.drawText('Qty', { x: rightX(font, 'Qty', 8, qtyColRight), y: cy, size: 8, font, color: gray });
+    page.drawText('Total', { x: rightX(font, 'Total', 8, totalColRight), y: cy, size: 8, font, color: gray });
+    cy -= 12;
+    page.drawLine({ start: { x: M, y: cy }, end: { x: pageW - M, y: cy }, thickness: 0.75, color: lightGray });
+    y = cy - 12;
+  };
+
   let currentOrder: string | undefined;
   for (const item of order.items) {
+    const titleLines = wrapText(item.title, font, 10, textWidth).slice(0, MAX_TITLE_LINES);
+    // Tall enough for the photo (32) or the title lines, whichever is bigger, plus the gap. 40 for 1-2 lines, as before.
+    const rowHeight = Math.max(imgSize + 8, 11 + 13 * (titleLines.length - 1) + 3 + 8);
+    const needsOrderHeader = Boolean(combinedOrders && item.orderNumber && item.orderNumber !== currentOrder);
+    if (y - (needsOrderHeader ? 14 : 0) - (rowHeight - 8) < SLIP_BOTTOM) {
+      startNextPage();
+      currentOrder = undefined; // repeat the order sub-header on the new page
+    }
     if (combinedOrders && item.orderNumber && item.orderNumber !== currentOrder) {
       currentOrder = item.orderNumber;
       page.drawText(`Order ${currentOrder}`, { x: M, y: y - 8, size: 8, font: fontBold, color: accent });
@@ -530,7 +578,6 @@ async function drawSlip(
       });
     }
 
-    const titleLines = wrapText(item.title, font, 10, textWidth).slice(0, 2);
     let ty = rowTop - 11;
     for (const line of titleLines) {
       page.drawText(line, { x: textX, y: ty, size: 10, font, color: black });
@@ -545,8 +592,13 @@ async function drawSlip(
     page.drawText(qtyStr, { x: rightX(fontBold, qtyStr, 10, qtyColRight), y: rowTop - 11, size: 10, font: fontBold, color: qtyColor });
     page.drawText(totalStr, { x: rightX(fontBold, totalStr, 10, totalColRight), y: rowTop - 11, size: 10, font: fontBold, color: black });
 
-    y = rowTop - imgSize - 8;
+    y = rowTop - rowHeight;
   }
+
+  // The rule and totals need room too; if they do not fit under the last item they go on one more page.
+  const totalsRowCount = [order.subtotal, order.shippingCost, order.tax].filter((v) => v !== null).length;
+  const totalsHeight = 16 + totalsRowCount * 14 + (order.total !== null ? 2 + 13 : 0);
+  if (y - totalsHeight < SLIP_BOTTOM) startNextPage();
 
   page.drawLine({ start: { x: M, y }, end: { x: pageW - M, y }, thickness: 0.75, color: lightGray });
   y -= 16;
@@ -575,6 +627,14 @@ async function drawSlip(
     const valStr = fmt$(order.total);
     page.drawText(valStr, { x: rightX(fontBold, valStr, 13, totalColRight), y, size: 13, font: fontBold, color: black });
   }
+
+  if (pages.length > 1) {
+    pages.forEach((p, i) => {
+      const label = `Page ${i + 1} of ${pages.length}`;
+      p.drawText(label, { x: centerX(font, label, 7, centerLineX), y: 5, size: 7, font, color: gray });
+    });
+  }
+  return pages;
 }
 
 /**
@@ -596,17 +656,20 @@ export async function generatePackingSlipPdf(
     const tempDoc = await PDFDocument.create();
     const tFont = await tempDoc.embedFont(StandardFonts.Helvetica);
     const tFontBold = await tempDoc.embedFont(StandardFonts.HelveticaBold);
-    const tempPage = tempDoc.addPage([SLIP_W, SLIP_H]);
-    await drawSlip(tempPage, tempDoc, ord, tFont, tFontBold);
+    await drawSlip(tempDoc, ord, tFont, tFontBold);
     
-    // 2. Embed the 5x8.5 slip into our final 8.5x11 document
-    const [embeddedSlip] = await pdfDoc.embedPdf(await tempDoc.save());
+    // 2. Embed the 5x8.5 slip pages into our final 8.5x11 document (one page for a normal slip,
+    // more when a long order continues; each becomes its own sheet, so lp prints them all)
+    const slipBytes = await tempDoc.save();
+    const slipPageCount = tempDoc.getPageCount();
+    const embeddedSlips = await pdfDoc.embedPdf(slipBytes, Array.from({ length: slipPageCount }, (_, i) => i));
     
-    // 3. Create the final 8.5x11 page (matches standard Letter size)
+    // 3. Create the final 8.5x11 page(s) (matches standard Letter size)
     // This prevents the Canon printer from throwing a "paper size mismatch" warning.
     // The content is drawn rotated at the top.
     const FINAL_W = 8.5 * 72;
     const FINAL_H = 11 * 72;
+    for (const embeddedSlip of embeddedSlips) {
     const page = pdfDoc.addPage([FINAL_W, FINAL_H]);
     
     // 4. Draw the embedded slip rotated 90 degrees CW at the top of the page
@@ -631,6 +694,7 @@ export async function generatePackingSlipPdf(
       yScale: s,
       rotate: degrees(90),
     });
+    }
   };
 
   await createRotatedPage(order);
