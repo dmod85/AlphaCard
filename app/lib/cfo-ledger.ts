@@ -20,6 +20,16 @@ export const CFO_SUPPLY_CATEGORIES = [
 ] as const;
 export type CfoSupplyCategory = (typeof CFO_SUPPLY_CATEGORIES)[number];
 
+export const POOL_TYPES = [
+  'Player Pool',
+  'Box Product',
+  'Card Lot',
+  'Personal Collection',
+  'Consignment',
+  'Unassigned',
+] as const;
+export type PoolType = (typeof POOL_TYPES)[number];
+
 export const SUPPLY_FLOOR_REFERENCE = [
   {
     service: 'eBay Standard Envelope (ESE)',
@@ -32,14 +42,6 @@ export const SUPPLY_FLOOR_REFERENCE = [
     breakdown: 'Penny sleeve + toploader + team bag + ding defenders + 6x9 bubble mailer + tape + thermal label',
   },
 ] as const;
-
-export type PoolType =
-  | 'Player Pool'
-  | 'Box Product'
-  | 'Card Lot'
-  | 'Personal Collection'
-  | 'Consignment'
-  | 'Unassigned';
 
 export type PoolStatus = 'House Money' | 'Recovering' | 'No Sales Yet' | 'No Cost Basis';
 
@@ -63,6 +65,7 @@ export interface RawSaleRow {
   shipping_cost?: number | string | null;
   refund_amount?: number | string | null;
   exclude_from_stats?: boolean | null;
+  cfo_notes?: string | null;
 }
 
 export interface RawPurchaseRow {
@@ -80,6 +83,7 @@ export interface RawPurchaseRow {
   bought_from?: string | null;
   notes?: string | null;
   cfo_acq_type?: string | null;
+  cfo_description?: string | null;
 }
 
 export interface RawSupplyRow {
@@ -90,6 +94,12 @@ export interface RawSupplyRow {
   vendor?: string | null;
   qty: number | string;
   unit_cost: number | string;
+  notes?: string | null;
+}
+
+export interface RawPoolMetaRow {
+  pool_sku: string;
+  pool_type?: PoolType | null;
   notes?: string | null;
 }
 
@@ -108,6 +118,7 @@ export interface CfoTransactionRow {
   qty: number;
   grossSale: number;
   buyerShipping: number; // Counted once per order (on head line)
+  storedBuyerShipping: number;
   finalValueFee: number;
   adFee: number | null;
   shippingLabel: number | null;
@@ -119,6 +130,8 @@ export interface CfoTransactionRow {
   hasOverstatedShipping: boolean;
   overstatedShippingDelta: number;
   isEstimatedFvf: boolean;
+  autoNotes: string;
+  customNotes: string;
   notes: string;
 }
 
@@ -157,6 +170,8 @@ export interface CfoPoolMasterRow {
   poolType: PoolType;
   acqRows: number;
   salesLines: number;
+  autoNotes: string;
+  customNotes: string;
   notes: string;
 }
 
@@ -287,13 +302,14 @@ export function isConsignmentSku(sku: string): boolean {
 export function classifyPoolType(
   poolSku: string,
   acqs: CfoAcquisitionRow[],
-  sales: CfoTransactionRow[]
+  sales: CfoTransactionRow[],
+  override?: PoolType | null
 ): PoolType {
+  if (override && (POOL_TYPES as readonly string[]).includes(override)) return override;
   if (poolSku === 'UNASSIGNED') return 'Unassigned';
   if (isConsignmentSku(poolSku) || sales.some((s) => s.isConsignment)) return 'Consignment';
   if (/^PC[_-]|PERSONAL/i.test(poolSku)) return 'Personal Collection';
   if (/_LOT$/i.test(poolSku) || /LOT$/i.test(poolSku)) {
-    // Player pools like Sophie_Lot, Wemby_Lot, Flagg_Lot
     const prefix = poolSku.replace(/[_-]?LOT$/i, '');
     if (prefix.length > 0 && !/^\d{4}/.test(prefix)) return 'Player Pool';
     return 'Card Lot';
@@ -304,10 +320,6 @@ export function classifyPoolType(
   return 'Player Pool';
 }
 
-/**
- * Auto-classify a card_purchases row into Box Rip / Lot / Single / Grading / '' (Unmapped),
- * matching the AlphaCard Google Sheet mapping rules.
- */
 export function classifyAcquisitionType(row: RawPurchaseRow): {
   type: CfoAcqType | '';
   isExplicit: boolean;
@@ -325,7 +337,6 @@ export function classifyAcquisitionType(row: RawPurchaseRow): {
   const boxSize = String(row.box_size ?? '').trim();
   const notes = String(row.notes ?? '').trim();
   const sku = String(row.sku ?? '').trim();
-  const combined = `${boxSize} ${notes} ${row.brand ?? ''} ${row.series ?? ''}`.trim();
 
   if (/\b(psa|bgs|sgc|cgc|grading|grade fee)\b/i.test(boxSize) || /\bgrading fee\b/i.test(notes)) {
     return { type: 'Grading', isExplicit: false, typeNote: 'Auto: Grading' };
@@ -359,6 +370,8 @@ export function classifyAcquisitionType(row: RawPurchaseRow): {
 }
 
 function buildDescription(row: RawPurchaseRow): string {
+  const explicit = String(row.cfo_description ?? '').trim();
+  if (explicit) return explicit;
   const parts = [row.year ? String(row.year) : '', row.brand, row.series, row.sport, row.team]
     .map((p) => String(p ?? '').trim())
     .filter(Boolean);
@@ -370,8 +383,9 @@ function buildDescription(row: RawPurchaseRow): string {
 export interface BuildLedgerOptions {
   settings?: PnlSettings;
   includeExcludedAndConsignment?: boolean;
-  yearFilter?: string; // 'ALL' | '2026' | '2025' ...
-  monthFilter?: string; // 'ALL' | '2026-12' ...
+  yearFilter?: string;
+  monthFilter?: string;
+  poolMeta?: RawPoolMetaRow[];
 }
 
 export function buildCfoLedger(
@@ -385,8 +399,11 @@ export function buildCfoLedger(
   const yearFilter = options.yearFilter ?? 'ALL';
   const monthFilter = options.monthFilter ?? 'ALL';
 
-  // Determine order head IDs across ALL sales before date filtering so combined
-  // order shipping attribution stays deterministic.
+  const poolMetaMap = new Map<string, RawPoolMetaRow>();
+  for (const pm of options.poolMeta ?? []) {
+    if (pm.pool_sku) poolMetaMap.set(pm.pool_sku, pm);
+  }
+
   const headMap = orderHeadIds(
     rawSales.map((s) => ({
       id: s.id,
@@ -396,7 +413,6 @@ export function buildCfoLedger(
     }))
   );
 
-  // Count lines per order to detect combined orders
   const orderLineCounts = new Map<string, number>();
   for (const s of rawSales) {
     orderLineCounts.set(s.order_number, (orderLineCounts.get(s.order_number) ?? 0) + 1);
@@ -428,10 +444,9 @@ export function buildCfoLedger(
     const isOrderHead = headMap.get(s.order_number) === s.id;
     const isCombined = (orderLineCounts.get(s.order_number) ?? 1) > 1;
     const grossSale = roundMoney(num(s.sold_for));
-    const storedBuyerShip = roundMoney(num(s.order_shipping_cost));
-    const buyerShipping = isOrderHead ? storedBuyerShip : 0;
+    const storedBuyerShipping = roundMoney(num(s.order_shipping_cost));
+    const buyerShipping = isOrderHead ? storedBuyerShipping : 0;
 
-    // Detect combined orders where stored shipping > (order_total - order_subtotal)
     let hasOverstatedShipping = false;
     let overstatedShippingDelta = 0;
     if (isOrderHead && isCombined && buyerShipping > 0) {
@@ -476,6 +491,9 @@ export function buildCfoLedger(
     if (isConsignment) noteParts.push('JE Consignment');
     if (refunds > 0) noteParts.push(`Refund -$${refunds.toFixed(2)}`);
 
+    const autoNotes = noteParts.join(' · ');
+    const customNotes = String(s.cfo_notes ?? '').trim();
+
     transactions.push({
       id: s.id,
       saleDate,
@@ -489,6 +507,7 @@ export function buildCfoLedger(
       qty: Math.max(Math.round(num(s.quantity_sold)) || 1, 1),
       grossSale,
       buyerShipping,
+      storedBuyerShipping,
       finalValueFee,
       adFee: adFee != null ? roundMoney(adFee) : null,
       shippingLabel: shippingLabel != null ? roundMoney(shippingLabel) : null,
@@ -500,7 +519,9 @@ export function buildCfoLedger(
       hasOverstatedShipping,
       overstatedShippingDelta,
       isEstimatedFvf,
-      notes: noteParts.join(' · '),
+      autoNotes,
+      customNotes,
+      notes: customNotes || autoNotes,
     });
   }
 
@@ -568,12 +589,11 @@ export function buildCfoLedger(
     });
   }
 
-  // Active transactions used for P&L totals (controlled by toggle)
   const activeTransactions = includeExcluded
     ? transactions
     : transactions.filter((t) => !t.excludedFromStats && !t.isConsignment);
 
-  // 4. Data Quality & Reconciliation Flags (computed over all transactions in period)
+  // 4. Data Quality & Reconciliation Flags
   const flags: CfoDataQualityFlags = {
     combinedOverstatedOrders: 0,
     overstatedShippingTotal: 0,
@@ -674,7 +694,7 @@ export function buildCfoLedger(
     },
   ];
 
-  // 7. Pools Master & Pool / SKU ROI Tracker (Option 2 Shared Pools)
+  // 7. Pools Master & Pool / SKU ROI Tracker
   const poolSkus = new Set<string>();
   const acqsByPool = new Map<string, CfoAcquisitionRow[]>();
   const salesByPool = new Map<string, CfoTransactionRow[]>();
@@ -698,7 +718,8 @@ export function buildCfoLedger(
   for (const poolSku of Array.from(poolSkus).sort((a, b) => a.localeCompare(b))) {
     const pAcqs = acqsByPool.get(poolSku) ?? [];
     const pSales = salesByPool.get(poolSku) ?? [];
-    const poolType = classifyPoolType(poolSku, pAcqs, pSales);
+    const meta = poolMetaMap.get(poolSku);
+    const poolType = classifyPoolType(poolSku, pAcqs, pSales, meta?.pool_type ?? null);
 
     const acqCost = roundMoney(pAcqs.reduce((s, a) => s + a.totalCost, 0));
     const unitsAcquired = pAcqs.reduce((s, a) => s + a.qty, 0);
@@ -710,27 +731,27 @@ export function buildCfoLedger(
     const roi = acqCost > 0 ? ((netEbayPayouts - acqCost) / acqCost) * 100 : null;
 
     let status: PoolStatus;
-    if (acqCost <= 0) {
-      status = 'No Cost Basis';
-    } else if (netEbayPayouts >= acqCost) {
-      status = 'House Money';
-    } else if (pSales.length > 0) {
-      status = 'Recovering';
-    } else {
-      status = 'No Sales Yet';
-    }
+    if (acqCost <= 0) status = 'No Cost Basis';
+    else if (netEbayPayouts >= acqCost) status = 'House Money';
+    else if (pSales.length > 0) status = 'Recovering';
+    else status = 'No Sales Yet';
 
     const masterNotes: string[] = [];
     if (poolSku === 'UNASSIGNED') masterNotes.push('Missing SKU on sales or purchases');
     if (pAcqs.length === 0 && pSales.length > 0) masterNotes.push('Sales without logged acquisition cost');
     if (pAcqs.length > 0 && pSales.length === 0) masterNotes.push('No sales recorded yet');
 
+    const autoNotes = masterNotes.join(' · ');
+    const customNotes = String(meta?.notes ?? '').trim();
+
     poolsMaster.push({
       poolSku,
       poolType,
       acqRows: pAcqs.length,
       salesLines: pSales.length,
-      notes: masterNotes.join(' · '),
+      autoNotes,
+      customNotes,
+      notes: customNotes || autoNotes,
     });
 
     poolsRoi.push({
@@ -749,7 +770,6 @@ export function buildCfoLedger(
     });
   }
 
-  // Sort ROI tracker by Pool Cash Profit descending by default
   poolsRoi.sort((a, b) => b.poolCashProfit - a.poolCashProfit);
 
   // 8. Company-Wide Cash P&L Summary
