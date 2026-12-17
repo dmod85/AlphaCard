@@ -15,6 +15,7 @@ const NAV_ITEMS = [
   { href: '/pre-grade', label: 'Pre-Grade', icon: '🏅' },
   { href: '/listing-details', label: 'Listing Details', icon: '🔎' },
   { href: '/analytics', label: 'Analytics', icon: '📊' },
+  { href: '/cfo-dashboard', label: 'CFO Dashboard', icon: '💼' },
 ];
 
 export default function Navigation({
