@@ -3,6 +3,7 @@ import { supabaseAdmin } from '@/app/lib/supabase-admin';
 import { DEFAULT_PNL_SETTINGS, type PnlSettings } from '@/app/lib/pnl';
 import { setSalesExcluded, withExclusionFlags } from '@/app/lib/sale-exclusions';
 import { CFO_ACQ_TYPES, CFO_SUPPLY_CATEGORIES, POOL_TYPES } from '@/app/lib/cfo-ledger';
+import { isMissingColumnError, isMissingRelationError, stripMissingColumns } from '@/app/lib/cfo-schema';
 
 const PAGE_SIZE = 1000;
 
@@ -91,7 +92,7 @@ export async function GET() {
 
     let supplies: Record<string, any>[] = [];
     if (suppliesRes.error) {
-      if (suppliesRes.error.code === '42P01' || /cfo_supplies/i.test(suppliesRes.error.message || '')) {
+      if (isMissingRelationError(suppliesRes.error, 'cfo_supplies')) {
         migrationNeeded = true;
       } else {
         throw suppliesRes.error;
@@ -102,7 +103,7 @@ export async function GET() {
 
     let poolMeta: Record<string, any>[] = [];
     if (poolsRes.error) {
-      if (poolsRes.error.code === '42P01' || /cfo_pools/i.test(poolsRes.error.message || '')) {
+      if (isMissingRelationError(poolsRes.error, 'cfo_pools')) {
         migrationNeeded = true;
       } else {
         throw poolsRes.error;
@@ -152,8 +153,8 @@ export async function POST(request: NextRequest) {
         cfo_description: body.cfo_description ? String(body.cfo_description).trim() : null,
       };
       let { data, error } = await supabaseAdmin.from('card_purchases').insert(row).select().single();
-      if (error && (error.code === '42703' || /cfo_acq_type|cfo_description/i.test(error.message || ''))) {
-        const { cfo_acq_type: _a, cfo_description: _d, ...fallback } = row;
+      if (error && isMissingColumnError(error, ['cfo_acq_type', 'cfo_description'])) {
+        const fallback = stripMissingColumns(row, error, ['cfo_acq_type', 'cfo_description']);
         ({ data, error } = await supabaseAdmin.from('card_purchases').insert(fallback).select().single());
       }
       if (error) throw error;
@@ -242,7 +243,7 @@ export async function PATCH(request: NextRequest) {
           .single();
 
         if (error) {
-          if (error.code === '42703' || /refund_amount|cfo_notes/i.test(error.message || '')) {
+          if (isMissingColumnError(error, ['refund_amount', 'cfo_notes'])) {
             return NextResponse.json(
               { error: 'Run migration 20261217_cfo_dashboard.sql to save refunds & CFO notes.' },
               { status: 400 }
@@ -293,7 +294,7 @@ export async function PATCH(request: NextRequest) {
         .single();
 
       if (error) {
-        if (error.code === '42703' || /cfo_acq_type|cfo_description/i.test(error.message || '')) {
+        if (isMissingColumnError(error, ['cfo_acq_type', 'cfo_description'])) {
           return NextResponse.json(
             { error: 'Run migration 20261217_cfo_dashboard.sql to save CFO type & description overrides.' },
             { status: 400 }
@@ -395,7 +396,7 @@ export async function PATCH(request: NextRequest) {
         .single();
 
       if (error) {
-        if (error.code === '42P01' || /cfo_pools/i.test(error.message || '')) {
+        if (isMissingRelationError(error, 'cfo_pools')) {
           return NextResponse.json(
             { error: 'Run migration 20261217_cfo_dashboard.sql to save Pool Type & Notes.' },
             { status: 400 }
