@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowDownUp,
   Download,
   ExternalLink,
@@ -343,7 +342,6 @@ export default function CfoDashboardPage() {
   const [rawPoolMeta, setRawPoolMeta] = useState<RawPoolMetaRow[]>([]);
   const [operatingExpenses, setOperatingExpenses] = useState<OperatingExpenseRow[]>([]);
   const [settings, setSettings] = useState<PnlSettings>(DEFAULT_PNL_SETTINGS);
-  const [migrationNeeded, setMigrationNeeded] = useState(false);
 
   // Active spreadsheet cell & per-cell save feedback
   const [activeCell, setActiveCell] = useState<ActiveCell | null>(null);
@@ -417,7 +415,6 @@ export default function CfoDashboardPage() {
       setRawPoolMeta(data.poolMeta ?? []);
       setOperatingExpenses(data.operatingExpenses ?? []);
       if (data.settings) setSettings(data.settings);
-      setMigrationNeeded(Boolean(data.migrationNeeded));
     } catch (err: any) {
       setError(err.message || 'Failed to load CFO dashboard');
     } finally {
@@ -906,21 +903,6 @@ export default function CfoDashboardPage() {
         {toast && (
           <div className="fixed bottom-5 right-5 z-50 bg-gray-900 border border-green-500/40 text-green-300 text-xs px-4 py-2.5 rounded-lg shadow-xl">
             {toast}
-          </div>
-        )}
-
-        {/* Optional migration banner */}
-        {migrationNeeded && (
-          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3.5 flex items-start gap-3 text-xs text-amber-200">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-            <div>
-              <span className="font-semibold text-amber-300">Migration pending:</span>{' '}
-              Run <code className="bg-gray-900 px-1.5 py-0.5 rounded text-amber-200">supabase/migrations/20261217_cfo_dashboard.sql</code> in Supabase to enable saving{' '}
-              <span className="font-medium">Supplies &amp; Overhead</span>,{' '}
-              <span className="font-medium">Pools Master</span> notes/types, manual{' '}
-              <span className="font-medium">Refunds</span>, and{' '}
-              <span className="font-medium">Acquisition Type</span> overrides. Editing core fields on existing sales and purchases works immediately.
-            </div>
           </div>
         )}
 
@@ -2151,7 +2133,7 @@ export default function CfoDashboardPage() {
                 />
                 <button
                   type="submit"
-                  disabled={savingSupply || migrationNeeded}
+                  disabled={savingSupply}
                   className="flex items-center justify-center gap-1.5 px-4 py-1.5 rounded-lg bg-green-600 hover:bg-green-500 text-xs font-medium text-white transition disabled:opacity-40"
                 >
                   <Plus className="w-3.5 h-3.5" />
