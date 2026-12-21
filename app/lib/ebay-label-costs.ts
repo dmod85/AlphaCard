@@ -7,6 +7,7 @@ import {
     matchLabelAmount,
 } from '@/app/lib/ebay-finances';
 import { patchesForOrderCosts } from '@/app/lib/order-costs';
+import { fetchAllPages } from '@/app/lib/supabase-pages';
 
 export type ApplyLabelCostsOpts = {
     days?: number;
@@ -66,13 +67,47 @@ export async function applySellerLabelCosts(
     fromDate.setHours(0, 0, 0, 0);
     const cutoff = fromDate.toISOString();
 
-    const { data: sales, error: salesErr } = await supabaseAdmin
-        .from('ebay_sales')
-        .select(
-            'id, order_number, sales_record_number, sale_date, tracking_number, shipping_cost, buyer, shipping_service, shipped_at, quantity_sold, sold_for, ebay_fee, advertising_fee, order_shipping_cost'
-        )
-        .order('sale_date', { ascending: true });
-    if (salesErr) throw salesErr;
+    const COST_COLUMNS =
+        'id, order_number, sales_record_number, sale_date, tracking_number, shipping_cost, buyer, shipping_service, shipped_at, quantity_sold, sold_for, ebay_fee, advertising_fee, order_shipping_cost';
+
+    // Supabase caps a single response at 1,000 rows. Loading the whole table
+    // ordered by sale_date ascending only returned the oldest 1,000 rows, so
+    // recent orders never got label costs or ad fees. Load just what we need.
+    let sales: SaleLine[];
+    if (orderId) {
+        // Single-order refresh: look the order up directly.
+        sales = await fetchAllPages<SaleLine>((from, to) =>
+            supabaseAdmin
+                .from('ebay_sales')
+                .select(COST_COLUMNS)
+                .eq('order_number', orderId)
+                .order('sale_date', { ascending: true })
+                .order('id', { ascending: true })
+                .range(from, to)
+        );
+    } else {
+        // Bulk refresh: orders from the lookback window plus 14 days of padding
+        // so labels posted late still match orders placed just before it.
+        const paddedFrom = new Date(fromDate);
+        paddedFrom.setDate(paddedFrom.getDate() - 14);
+        const paddedFromIso = paddedFrom.toISOString();
+        sales = await fetchAllPages<SaleLine>((from, to) =>
+            supabaseAdmin
+                .from('ebay_sales')
+                .select(COST_COLUMNS)
+                .gte('sale_date', paddedFromIso)
+                .order('sale_date', { ascending: false })
+                .order('id', { ascending: true })
+                .range(from, to)
+        );
+        // Keep lines within an order oldest-first, as before (lines[0] is the head).
+        sales.sort((a, b) => {
+            const da = a.sale_date || '';
+            const db = b.sale_date || '';
+            if (da !== db) return da < db ? -1 : 1;
+            return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        });
+    }
 
     const byOrder = new Map<string, SaleLine[]>();
     for (const s of (sales ?? []) as SaleLine[]) {
@@ -131,12 +166,15 @@ export async function applySellerLabelCosts(
     };
 
     const emptySales = async (): Promise<Record<string, unknown>[]> => {
-        const { data, error } = await supabaseAdmin
-            .from('ebay_sales')
-            .select('*')
-            .order('sale_date', { ascending: false });
-        if (error) throw error;
-        return (await withExclusionFlags((data ?? []) as Array<{ id: string }>)) as Record<string, unknown>[];
+        const data = await fetchAllPages<Record<string, unknown>>((from, to) =>
+            supabaseAdmin
+                .from('ebay_sales')
+                .select('*')
+                .order('sale_date', { ascending: false })
+                .order('id', { ascending: true })
+                .range(from, to)
+        );
+        return (await withExclusionFlags(data as Array<{ id: string }>)) as Record<string, unknown>[];
     };
 
     if (orderId) {
