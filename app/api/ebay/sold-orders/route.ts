@@ -20,6 +20,7 @@ import { applyCostDefaultsToRow } from '@/app/lib/pnl';
 import { applySellerLabelCosts } from '@/app/lib/ebay-label-costs';
 import { clearEstimatedAdFees } from '@/app/lib/clear-estimated-ads';
 import { setSalesExcluded, withExclusionFlags } from '@/app/lib/sale-exclusions';
+import { fetchAllPages } from '@/app/lib/supabase-pages';
 
 // -----------------------------------------------------------------------
 // eBay Trading API: GetOrders with OrderStatus=Completed
@@ -37,6 +38,18 @@ import { setSalesExcluded, withExclusionFlags } from '@/app/lib/sale-exclusions'
 // PATCH /api/ebay/sold-orders         — update a single sale's SKU
 //   body: { id, sku }
 // -----------------------------------------------------------------------
+// Supabase caps a response at 1,000 rows; page through so older sales aren't dropped.
+async function loadAllSales(): Promise<Array<{ id: string }>> {
+  return fetchAllPages<{ id: string }>((from, to) =>
+    supabaseAdmin
+      .from('ebay_sales')
+      .select('*')
+      .order('sale_date', { ascending: false })
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
+}
+
 // GET handler — sync from eBay and/or return DB rows
 // -----------------------------------------------------------------------
 export async function GET(request: NextRequest) {
@@ -61,12 +74,8 @@ export async function GET(request: NextRequest) {
 
     // If not syncing, just return DB rows
     if (!shouldSync) {
-      const { data, error } = await supabaseAdmin
-        .from('ebay_sales')
-        .select('*')
-        .order('sale_date', { ascending: false });
-      if (error) throw error;
-      return NextResponse.json({ sales: await withExclusionFlags(data ?? []), synced: 0 });
+      const data = await loadAllSales();
+      return NextResponse.json({ sales: await withExclusionFlags(data), synced: 0 });
     }
 
     // Build date range:
@@ -244,14 +253,10 @@ export async function GET(request: NextRequest) {
       console.error('[sold-orders] label costs:', labelErr?.message || labelErr);
     }
 
-    const { data: allSales, error: fetchErr } = await supabaseAdmin
-      .from('ebay_sales')
-      .select('*')
-      .order('sale_date', { ascending: false });
-    if (fetchErr) throw fetchErr;
+    const allSales = await loadAllSales();
 
     return NextResponse.json({
-      sales: await withExclusionFlags(allSales ?? []),
+      sales: await withExclusionFlags(allSales),
       synced,
       feesUpdated,
       picturesFilled,
