@@ -2,6 +2,8 @@
 
 > Automated identification, valuation, and listing of sports cards with a focus on misidentified parallels and undervalued "stale" listings.
 
+> **Agent docs:** read [`docs/PRODUCT.md`](docs/PRODUCT.md) (purpose, business rules, approval gates), [`docs/DESIGN.md`](docs/DESIGN.md) (UI conventions), [`docs/SECURITY.md`](docs/SECURITY.md) (secrets, access, deploy boundaries) and [`verify.md`](verify.md) (how to verify a change) before changing this repo.
+
 ## Architecture
 
 ```
