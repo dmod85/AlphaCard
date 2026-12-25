@@ -6,7 +6,8 @@ import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { printAlerts } from './print-alerts.mjs';
-import { extractLabelKeys, resolveLabelMatch, resolveLabelOrders, LABEL_SALES_SCAN_LIMIT } from './label-match.mjs';
+import { resolveLabelMatch, resolveLabelOrders, LABEL_SALES_SCAN_LIMIT } from './label-match.mjs';
+import { loadLabelMatchRows } from './label-lookup.mjs';
 import { buildTsplLabelPayload } from './label-tspl.mjs';
 import { decideLabelRetry, isRetryableLabelError, recordLabelFailure, LABEL_RETRY_MAX_ATTEMPTS } from './label-retry.mjs';
 import { supabaseLookupError, retryTransient } from './supabase-error.mjs';
@@ -645,20 +646,10 @@ function salesClient() {
     });
 }
 
-async function fetchSalesByKeys(client, select, compact) {
-    const { orderNumbers, trackings } = extractLabelKeys(compact);
-    const extra = [];
-    if (orderNumbers.length) {
-        const { data, error, status } = await client.from('ebay_sales').select(select).in('order_number', orderNumbers);
-        if (error) throw supabaseLookupError(error, status);
-        extra.push(...(data ?? []));
-    }
-    if (trackings.length) {
-        const { data, error, status } = await client.from('ebay_sales').select(select).in('tracking_number', trackings);
-        if (error) throw supabaseLookupError(error, status);
-        extra.push(...(data ?? []));
-    }
-    return extra;
+async function fetchSalesBy(client, select, column, keys) {
+    const { data, error, status } = await client.from('ebay_sales').select(select).in(column, keys);
+    if (error) throw supabaseLookupError(error, status);
+    return data ?? [];
 }
 
 async function matchLabelToOrder(filePath) {
@@ -667,21 +658,28 @@ async function matchLabelToOrder(filePath) {
     const compact = `${path.basename(filePath)}\n${await pdfText(filePath)}`.replace(/\s+/g, '').toUpperCase();
     const client = salesClient();
     const select = 'order_number, tracking_number, printed_at, sale_date, ship_to_name, ship_to_street1, ship_to_zip, buyer';
-    const { data, error, status } = await client
-        .from('ebay_sales')
-        .select(select)
-        .order('sale_date', { ascending: false })
-        .limit(LABEL_SALES_SCAN_LIMIT);
-    if (error) throw supabaseLookupError(error, status);
-    const keyed = await fetchSalesByKeys(client, select, compact);
-    const seen = new Set();
-    const rows = [];
-    for (const row of [...keyed, ...(data ?? [])]) {
-        const id = `${row.order_number}|${row.tracking_number || ''}`;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        rows.push(row);
-    }
+    const rows = await loadLabelMatchRows({
+        compact,
+        byOrders: (keys) => fetchSalesBy(client, select, 'order_number', keys),
+        byTrackings: (keys) => fetchSalesBy(client, select, 'tracking_number', keys),
+        scan: async () => {
+            const { data, error, status } = await client
+                .from('ebay_sales')
+                .select(select)
+                .order('sale_date', { ascending: false })
+                .limit(LABEL_SALES_SCAN_LIMIT);
+            if (error) throw supabaseLookupError(error, status);
+            return data ?? [];
+        },
+        // Row count, used only when a match came from a key the old lookup did not use.
+        salesCount: async () => {
+            const { count, error, status } = await client
+                .from('ebay_sales')
+                .select('order_number', { count: 'exact', head: true });
+            if (error) throw supabaseLookupError(error, status);
+            return count;
+        },
+    });
     return resolveLabelMatch(rows, compact);
 }
 

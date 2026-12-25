@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase-admin';
 import { parseAllocationMode } from '@/app/lib/pool-roi';
+import { attachPoolItems, isMissingPoolRelation } from '@/app/lib/purchase-pool-items';
 
 const ITEM_SELECT = '*, items:purchase_pool_items(*)';
 
@@ -35,16 +36,30 @@ export async function GET(request: NextRequest) {
       return query;
     };
 
-    let { data, error } = await run(ITEM_SELECT);
-    if (error && /purchase_pool_items|allocation_mode|expected_bulk_recovery/i.test(error.message || '')) {
-      ({ data, error } = await run('*'));
-    }
+    // Two flat queries instead of the `items:purchase_pool_items(*)` embed: the
+    // embed seq-scanned purchase_pool_items once per purchase.
+    const { data, error } = await run('*');
     if (error) {
       console.error('[purchases GET] Supabase error:', error.code, error.message);
       throw error;
     }
 
-    const purchases = (data ?? []).map(withDefaultPoolFields);
+    const rows = (data ?? []) as any[];
+    let items: any[] = [];
+    if (rows.length > 0) {
+      const loaded = await loadPoolItems(rows.map(r => r.id).filter(Boolean));
+      if (loaded.error) {
+        // Same as the old embed fallback: without the pool table, items are empty.
+        if (!isMissingPoolRelation(loaded.error.message)) {
+          console.error('[purchases GET] Supabase error:', loaded.error.code, loaded.error.message);
+          throw loaded.error;
+        }
+      } else {
+        items = loaded.items;
+      }
+    }
+
+    const purchases = attachPoolItems(rows, items).map(withDefaultPoolFields);
     return NextResponse.json({ purchases });
   } catch (err: any) {
     return NextResponse.json({ error: err.message, code: err.code }, { status: 500 });
@@ -179,6 +194,26 @@ async function updatePurchase(id: string, updates: Record<string, any>) {
   }
   if (error) throw error;
   return data;
+}
+
+const POOL_ITEMS_PAGE = 1000;
+
+/** Pool items for the given purchases, paged past Supabase's 1,000-row response cap. */
+async function loadPoolItems(purchaseIds: string[]) {
+  const items: any[] = [];
+  for (let from = 0; ; from += POOL_ITEMS_PAGE) {
+    const { data, error } = await supabaseAdmin
+      .from('purchase_pool_items')
+      .select('*')
+      .in('purchase_id', purchaseIds)
+      .order('sort_order', { ascending: true })
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, from + POOL_ITEMS_PAGE - 1);
+    if (error) return { items: [], error };
+    items.push(...(data ?? []));
+    if (!data || data.length < POOL_ITEMS_PAGE) return { items, error: null };
+  }
 }
 
 function withDefaultPoolFields(row: any) {
