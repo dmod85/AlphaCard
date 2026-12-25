@@ -1,0 +1,31 @@
+-- ============================================================================
+-- AlphaCard: Index ebay_sales.tracking_number (Disk IO, label lookup)
+--
+-- NOT APPLIED AUTOMATICALLY. Apply this by hand in the Supabase SQL editor
+-- only after the owner approves it.
+--
+-- Why: after tuning pass 1 (#46), scripts/label-print.mjs looks sales up by
+-- key first through scripts/label-lookup.mjs:
+--   client.from('ebay_sales').select(...).in('tracking_number', keys)
+-- PostgREST turns .in() into  tracking_number = ANY($1)  (or IN (...)).
+-- ebay_sales.order_number has idx_sales_order, but tracking_number has no
+-- index, so each tracking lookup is a sequential scan of ebay_sales
+-- (about 102 buffers on 1,548 rows). Target: <= 50 buffers per label lookup.
+--
+-- Plain (non-partial) btree on purpose: a parameterized
+-- tracking_number = ANY($1) does not prove  tracking_number IS NOT NULL  at
+-- plan time, so a partial index  WHERE tracking_number IS NOT NULL  may not
+-- be chosen. A plain btree serves .in() and .eq() lookups either way, and is
+-- tiny on a ~1,548-row table.
+--
+-- Not CONCURRENTLY: supabase db push and other transactional migration
+-- runners reject CREATE INDEX CONCURRENTLY inside a transaction block.
+-- ebay_sales is about 816 kB / 1,548 rows, so a regular CREATE INDEX holds
+-- its lock (SHARE, blocking writes but not reads) for milliseconds.
+--
+-- Safe to re-run (IF NOT EXISTS).
+-- Rollback (run by hand): DROP INDEX IF EXISTS public.idx_sales_tracking_number;
+-- ============================================================================
+
+CREATE INDEX IF NOT EXISTS idx_sales_tracking_number
+  ON public.ebay_sales (tracking_number);
