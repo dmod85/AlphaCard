@@ -1157,6 +1157,90 @@ export default function ListingDetailsPage() {
     setDescSyncSelected(new Set());
   }, [descriptionMismatches, descSyncSelected]);
 
+  const setCachedSearchDescOk = useCallback((ids: string[], locked: boolean) => {
+    const idSet = new Set(ids);
+    searchCacheRef.current.forEach((entry) => {
+      for (const row of entry.rows) {
+        if (idSet.has(row.itemId)) row.descriptionOk = locked;
+      }
+    });
+  }, []);
+
+  // Exclude (locked=true -> description_ok=true) or re-include (locked=false ->
+  // description_ok=false) one or more listings from Description Check template
+  // overwrites. Persisted in Supabase via /api/ebay/description-locks with
+  // optimistic UI update and rollback on failure.
+  const updateDescriptionLocks = useCallback(async (ids: string[], locked: boolean) => {
+    if (ids.length === 0) return;
+    const prevValues = new Map<string, boolean | undefined>();
+    setDescriptionOkMap((prev) => {
+      const next = { ...prev };
+      for (const id of ids) {
+        prevValues.set(id, prev[id]);
+        next[id] = locked;
+      }
+      return next;
+    });
+    setCachedSearchDescOk(ids, locked);
+    setDescSyncSelected((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set(prev);
+      for (const id of ids) next.delete(id);
+      return next.size === prev.size ? prev : next;
+    });
+    if (locked) {
+      // Clear any queued __description__ overwrite on newly locked listings so
+      // an earlier "Rewrite selected" cannot overwrite them on Submit Changes.
+      setEdits((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of ids) {
+          if (next[id] && '__description__' in next[id]) {
+            const { __description__: _, ...rest } = next[id];
+            if (Object.keys(rest).length === 0) delete next[id];
+            else next[id] = rest;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+    try {
+      const res = await fetch('/api/ebay/description-locks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(ids.length === 1 ? { itemId: ids[0], locked } : { itemIds: ids, locked }),
+      });
+      if (!res.ok) throw new Error('Failed to update description lock');
+    } catch {
+      setDescriptionOkMap((prev) => {
+        const next = { ...prev };
+        for (const id of ids) {
+          const prior = prevValues.get(id);
+          if (prior === undefined) delete next[id];
+          else next[id] = prior;
+        }
+        return next;
+      });
+      for (const id of ids) {
+        const prior = prevValues.get(id);
+        if (typeof prior === 'boolean') setCachedSearchDescOk([id], prior);
+      }
+    }
+  }, [setCachedSearchDescOk]);
+
+  const toggleDescriptionLock = useCallback((itemId: string, locked: boolean) => {
+    void updateDescriptionLocks([itemId], locked);
+  }, [updateDescriptionLocks]);
+
+  const skipSelectedDescriptions = useCallback(() => {
+    const ids = descriptionMismatches
+      .filter((m) => descSyncSelected.has(m.itemId))
+      .map((m) => m.itemId);
+    if (ids.length === 0) return;
+    void updateDescriptionLocks(ids, true);
+  }, [descriptionMismatches, descSyncSelected, updateDescriptionLocks]);
+
   // ── Advanced filter handlers ────────────────────────────────────────────────
   const addFilterCondition = useCallback(() => {
     setFilterConditions((prev) => [
@@ -1339,13 +1423,19 @@ export default function ListingDetailsPage() {
             };
           })
         );
-        // Optimistically mark description as OK for successfully submitted items
-        // (the server stamps description_ok=true in Supabase — this keeps local state in sync)
-        setDescriptionOkMap((prev) => {
-          const next = { ...prev };
-          successIds.forEach((id) => { next[id] = true; });
-          return next;
-        });
+        // Optimistically mark description as OK only for items whose description
+        // was actually included in this revision (matching revise-specifics server behavior)
+        const revisedDescIds = items
+          .filter((item) => successIds.has(item.itemId) && Boolean(item.description))
+          .map((item) => item.itemId);
+        if (revisedDescIds.length > 0) {
+          setDescriptionOkMap((prev) => {
+            const next = { ...prev };
+            revisedDescIds.forEach((id) => { next[id] = true; });
+            return next;
+          });
+          setCachedSearchDescOk(revisedDescIds, true);
+        }
         setEdits((prev) => {
           const next = { ...prev };
           successIds.forEach((id) => delete next[id]);
@@ -1359,7 +1449,7 @@ export default function ListingDetailsPage() {
     } finally {
       setSubmitting(false);
     }
-  }, [changedItemIds, submitting, edits, specificMap]);
+  }, [changedItemIds, submitting, edits, specificMap, setCachedSearchDescOk]);
 
   // ── Filter + sort ─────────────────────────────────────────────────────────
   // Only conditions with a usable value (or a valueless operator) actually filter anything
@@ -2254,36 +2344,58 @@ export default function ListingDetailsPage() {
                   )}
                 </label>
 
-                <button
-                  onClick={applyDescSync}
-                  disabled={descSyncSelected.size === 0}
-                  className="ml-auto px-3 py-1.5 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/40 hover:border-indigo-400/60 text-indigo-300 text-xs rounded-lg font-medium transition disabled:opacity-30 disabled:cursor-not-allowed"
-                >
-                  Rewrite selected ({descSyncSelected.size})
-                </button>
+                <div className="ml-auto flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={skipSelectedDescriptions}
+                    disabled={descSyncSelected.size === 0}
+                    title="Keep current descriptions for selected listings — exclude them from Description Check"
+                    className="px-3 py-1.5 bg-gray-800 hover:bg-amber-500/15 border border-gray-700 hover:border-amber-500/40 text-gray-300 hover:text-amber-300 text-xs rounded-lg font-medium transition disabled:opacity-30 disabled:cursor-not-allowed"
+                  >
+                    🔒 Skip selected ({descSyncSelected.size})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={applyDescSync}
+                    disabled={descSyncSelected.size === 0}
+                    className="px-3 py-1.5 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/40 hover:border-indigo-400/60 text-indigo-300 text-xs rounded-lg font-medium transition disabled:opacity-30 disabled:cursor-not-allowed"
+                  >
+                    Rewrite selected ({descSyncSelected.size})
+                  </button>
+                </div>
               </div>
 
               <div className="max-h-64 overflow-y-auto rounded-lg border border-gray-800 divide-y divide-gray-800/70">
                 {descriptionMismatches.map((m) => (
-                  <label
+                  <div
                     key={m.itemId}
-                    className="flex items-start gap-2.5 px-3 py-2 hover:bg-gray-800/40 cursor-pointer"
+                    className="flex items-start gap-2.5 px-3 py-2 hover:bg-gray-800/40"
                   >
-                    <input
-                      type="checkbox"
-                      checked={descSyncSelected.has(m.itemId)}
-                      onChange={() => toggleDescSyncSelected(m.itemId)}
-                      className="mt-0.5 w-3.5 h-3.5 accent-indigo-500 shrink-0"
-                    />
-                    <div className="min-w-0 flex-1 text-xs">
-                      <p className="text-gray-500 truncate" title={stripHtmlPreview(m.currentDescription)}>
-                        <span className="text-gray-700">was</span> {stripHtmlPreview(m.currentDescription) || <em className="text-gray-700">(empty)</em>}
-                      </p>
-                      <p className="text-indigo-300 truncate" title={stripHtmlPreview(m.suggestedDescription)}>
-                        <span className="text-indigo-600">→</span> {stripHtmlPreview(m.suggestedDescription)}
-                      </p>
-                    </div>
-                  </label>
+                    <label className="flex items-start gap-2.5 flex-1 min-w-0 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={descSyncSelected.has(m.itemId)}
+                        onChange={() => toggleDescSyncSelected(m.itemId)}
+                        className="mt-0.5 w-3.5 h-3.5 accent-indigo-500 shrink-0"
+                      />
+                      <div className="min-w-0 flex-1 text-xs">
+                        <p className="text-gray-500 truncate" title={stripHtmlPreview(m.currentDescription)}>
+                          <span className="text-gray-700">was</span> {stripHtmlPreview(m.currentDescription) || <em className="text-gray-700">(empty)</em>}
+                        </p>
+                        <p className="text-indigo-300 truncate" title={stripHtmlPreview(m.suggestedDescription)}>
+                          <span className="text-indigo-600">→</span> {stripHtmlPreview(m.suggestedDescription)}
+                        </p>
+                      </div>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => toggleDescriptionLock(m.itemId, true)}
+                      title="Keep this description as-is — lock/skip it so Description Check stops flagging it"
+                      className="shrink-0 px-2 py-1 bg-gray-800 hover:bg-amber-500/15 border border-gray-700 hover:border-amber-500/40 text-gray-400 hover:text-amber-300 text-[11px] rounded transition"
+                    >
+                      🔒 Skip
+                    </button>
+                  </div>
                 ))}
               </div>
             </>
@@ -2640,7 +2752,7 @@ export default function ListingDetailsPage() {
                       )}
                       {!('__description__' in itemEdits) && descSyncMismatchIds.has(listing.itemId) && (
                         <span
-                          className="absolute bottom-1.5 right-1.5 w-1.5 h-1.5 bg-indigo-400 rounded-full"
+                          className="absolute bottom-1.5 right-1.5 w-1.5 h-1.5 bg-indigo-400 rounded-full group-hover:opacity-0 transition-opacity pointer-events-none"
                           title="Description doesn't match the generated template — see Description Check"
                         />
                       )}
@@ -2651,7 +2763,13 @@ export default function ListingDetailsPage() {
                         />
                       )}
                       <button
+                        type="button"
                         onClick={() => toggleTitleLock(listing.itemId, !titleLocked[listing.itemId])}
+                        aria-label={
+                          titleLocked[listing.itemId]
+                            ? 'Unlock title for Title Check'
+                            : 'Lock title to exclude from Title Check'
+                        }
                         title={
                           titleLocked[listing.itemId]
                             ? 'Title locked — excluded from Title Check. Click to unlock.'
@@ -2664,6 +2782,28 @@ export default function ListingDetailsPage() {
                       >
                         {titleLocked[listing.itemId] ? '🔒' : '🔓'}
                       </button>
+                      {listing.itemId in descriptionOkMap && (
+                        <button
+                          type="button"
+                          onClick={() => toggleDescriptionLock(listing.itemId, !descriptionOkMap[listing.itemId])}
+                          aria-label={
+                            descriptionOkMap[listing.itemId]
+                              ? 'Unlock description to include in Description Check'
+                              : 'Lock description to exclude from Description Check'
+                          }
+                          title={
+                            descriptionOkMap[listing.itemId]
+                              ? 'Description locked/OK — excluded from Description Check (won’t be overwritten). Click to unlock and include in Description Check.'
+                              : 'Description flagged in Description Check — click to lock/skip so its description won’t be overwritten'
+                          }
+                          className={`absolute bottom-1 right-1.5 leading-none text-[10px] px-1 py-0.5 rounded transition-opacity opacity-0 group-hover:opacity-80 hover:!opacity-100 ${descriptionOkMap[listing.itemId]
+                            ? 'text-indigo-300 bg-gray-900/90 hover:bg-indigo-500/20'
+                            : 'text-amber-300 bg-gray-900/90 hover:bg-amber-500/20'
+                            }`}
+                        >
+                          {descriptionOkMap[listing.itemId] ? '📝🔒' : '📝🔓'}
+                        </button>
+                      )}
                     </td>
 
                     {/* Watchers — read-only, not editable (eBay's own live counter) */}
