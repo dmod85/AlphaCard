@@ -362,19 +362,19 @@ function buildSku(specifics: ItemSpecifics, titleYear?: string, titleBrand?: str
   return `${year4}-${cleanBrand}-${cleanSet}-${cleanSport}`;
 }
 
-function buildReviseItemRequest(itemId: string, seoTitle: string, description: string, token: string, sku?: string): string {
+function buildReviseItemRequest(itemId: string, seoTitle: string, description: string | null, token: string, sku?: string): string {
   const credentials = isOAuthToken(token)
     ? ''
     : `<RequesterCredentials><eBayAuthToken>${token}</eBayAuthToken></RequesterCredentials>`;
 
+  const descElement = description !== null ? `\n    <Description><![CDATA[${description}]]></Description>` : '';
   const skuElement = sku ? `\n    <SKU>${escapeXml(sku)}</SKU>` : '';
   return `<?xml version="1.0" encoding="utf-8"?>
 <ReviseItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
   ${credentials}
   <Item>
     <ItemID>${itemId}</ItemID>
-    <Title>${escapeXml(seoTitle)}</Title>
-    <Description><![CDATA[${description}]]></Description>${skuElement}
+    <Title>${escapeXml(seoTitle)}</Title>${descElement}${skuElement}
   </Item>
   <ErrorLanguage>en_US</ErrorLanguage>
   <WarningLevel>High</WarningLevel>
@@ -431,6 +431,17 @@ export async function POST(request: NextRequest) {
 
     const token = await getValidToken();
 
+    const itemIds = items.map((i) => i.itemId);
+    const { data: descRows } = await supabaseAdmin
+      .from('ebay_item_specifics')
+      .select('item_id, description_ok')
+      .in('item_id', itemIds);
+    const excludedDescIds = new Set(
+      (descRows ?? [])
+        .filter((r) => Boolean(r.description_ok))
+        .map((r) => r.item_id as string)
+    );
+
     const specificsMap = new Map<string, ItemSpecifics>();
     const skuMap = new Map<string, string>();
     await Promise.all(
@@ -458,7 +469,7 @@ export async function POST(request: NextRequest) {
       error?: string;
     }> = [];
 
-    const successfulItemIds: string[] = [];
+    const successfulDescItemIds: string[] = [];
 
     for (const item of items) {
       try {
@@ -467,7 +478,7 @@ export async function POST(request: NextRequest) {
 
         // Title is built strictly from item specifics — no parsing of the old title
         const seoTitle = buildSeoTitle(specifics);
-        const description = buildDescription(seoTitle);
+        const description = excludedDescIds.has(item.itemId) ? null : buildDescription(seoTitle);
 
         const titleYear = item.title.match(/\b((19|20)\d{2})\b/)?.[1];
         const titleBrand = extractBrandFromTitle(item.title);
@@ -483,7 +494,7 @@ export async function POST(request: NextRequest) {
         const ack = response.match(/<Ack>(.*?)<\/Ack>/)?.[1];
         if (ack === 'Success' || ack === 'Warning') {
           results.push({ itemId: item.itemId, success: true, seoTitle, sku: finalSku });
-          successfulItemIds.push(item.itemId);
+          if (description !== null) successfulDescItemIds.push(item.itemId);
         } else {
           const error = response.match(/<LongMessage>(.*?)<\/LongMessage>/)?.[1]
             || response.match(/<ShortMessage>(.*?)<\/ShortMessage>/)?.[1]
@@ -495,14 +506,14 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Stamp description_ok = true in Supabase for all successfully revised items.
+    // Stamp description_ok = true in Supabase for all items whose description was revised.
     // This lets the Description Check read from cache instead of re-fetching live HTML.
     // We use .update() (not upsert) so we only flip the flag without clobbering cached specifics.
-    if (successfulItemIds.length > 0) {
+    if (successfulDescItemIds.length > 0) {
       await supabaseAdmin
         .from('ebay_item_specifics')
         .update({ description_ok: true, updated_at: new Date().toISOString() })
-        .in('item_id', successfulItemIds);
+        .in('item_id', successfulDescItemIds);
     }
 
     return NextResponse.json({ results });
